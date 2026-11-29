@@ -22,6 +22,8 @@ PALETTE = {
         "success": "#1FA34A",
         "danger": "#D93025",
         "warn": "#C77700",
+        "warn_soft": "#FFF7E6",
+        "warn_border": "#F0D9A8",
         "track": "#EBEBF0",
         "row_alt": "#FBFBFD",
         "hover": "#F0F0F4",
@@ -41,6 +43,8 @@ PALETTE = {
         "success": "#30D158",
         "danger": "#FF453A",
         "warn": "#FF9F0A",
+        "warn_soft": "#3A2A10",
+        "warn_border": "#6B4A16",
         "track": "#3A3A3C",
         "row_alt": "#2A2A2D",
         "hover": "#333336",
@@ -523,6 +527,50 @@ QPushButton#PresetChip:checked {{
     border: 2px solid {p['accent']};
     background: {p['accent_soft']};
 }}
+/* 「＋ 新建预设」虚线卡：边框和文字都在 paintEvent 里画，
+   这里只兜住背景与内边距（避免被全局 QPushButton 规则画出实心边框） */
+QPushButton#AddPresetChip {{
+    background: transparent;
+    border: none;
+    border-radius: 9px;
+    padding: 0px;
+}}
+QPushButton#AddPresetChip:hover {{
+    background: {p['accent_soft']};
+}}
+
+/* 预设脏状态条：参数被改过才出现，颜色要"提醒"但不"报警" */
+#PresetDirtyBar {{
+    background: {p['warn_soft']};
+    border: 1px solid {p['warn_border']};
+    border-radius: 7px;
+}}
+#PresetDirtyText {{
+    color: {p['warn']};
+    font-size: 11.5px;
+}}
+QPushButton#PresetUpdateLink {{
+    background: transparent;
+    border: none;
+    color: {p['accent']};
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 4px;
+}}
+QPushButton#PresetUpdateLink:hover {{
+    text-decoration: underline;
+}}
+QPushButton#PresetResetLink {{
+    background: transparent;
+    border: none;
+    color: {p['text_dim']};
+    font-size: 11.5px;
+    padding: 2px 4px;
+}}
+QPushButton#PresetResetLink:hover {{
+    color: {p['text']};
+    text-decoration: underline;
+}}
 
 /* ---------------- 输入控件 ---------------- */
 QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QFontComboBox {{
@@ -565,6 +613,83 @@ QComboBox QAbstractItemView {{
     background: {p['content']};
     border: 1px solid {p['border']};
     border-radius: 9px;
+}}
+/* ---------------- 音轨 / 字幕多选下拉 ---------------- */
+QPushButton#TrackCombo {{
+    text-align: left;
+    padding: 5px 26px 5px 8px;
+    border: 1px solid {p['border_strong']};
+    border-radius: 6px;
+    background: {p['content']};
+    color: {p['text']};
+    font-size: 13px;
+    min-height: 20px;
+}}
+QPushButton#TrackCombo:hover {{
+    border-color: {p['accent']};
+}}
+QPushButton#TrackCombo:disabled {{
+    color: {p['text_faint']};
+    border-color: {p['border']};
+    background: {p['panel']};
+}}
+#TrackRow {{
+    border-radius: 6px;
+    background: transparent;
+}}
+#TrackRow:hover {{
+    background: {p['accent_soft']};
+}}
+#TrackRow[disabled="true"]:hover {{
+    background: transparent;
+}}
+#TrackHead {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {p['text_dim']};
+}}
+#TrackNum {{
+    font-family: {MONO_STACK};
+    font-size: 10.5px;
+    color: {p['text_faint']};
+}}
+#TrackMain {{
+    font-size: 12.5px;
+    color: {p['text']};
+}}
+#TrackMeta {{
+    font-size: 10.5px;
+    color: {p['text_faint']};
+}}
+#TrackLang {{
+    font-size: 10px;
+    color: {p['text_dim']};
+    background: {p['track']};
+    border-radius: 4px;
+    padding: 1px 5px;
+}}
+#TrackWhy {{
+    font-size: 10px;
+    color: {p['warn']};
+}}
+#TrackFoot {{
+    font-size: 10.5px;
+    color: {p['text_faint']};
+    padding: 5px 9px 2px;
+}}
+QPushButton#TrackLink {{
+    background: transparent;
+    border: none;
+    color: {p['accent']};
+    font-size: 11px;
+    padding: 1px 5px;
+}}
+QPushButton#TrackLink:hover {{
+    text-decoration: underline;
+}}
+QCheckBox#TrackExtra {{
+    font-size: 12.5px;
+    padding: 6px 3px 2px;
 }}
 #ComboPanelList {{
     background: transparent;

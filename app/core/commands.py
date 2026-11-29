@@ -613,7 +613,7 @@ def build_remux_steps(
     src: Path,
     dst: Path,
     container: Container,
-    audio_mode: str = "all",       # all / first / none
+    audio_mode: str = "all",       # all / first / none（旧接口，向后兼容）
     audio_codec: str = "copy",
     audio_bitrate_kbps: int = 192,
     audio_sample_rate: int = 0,     # 0 = 保持原始（仅重编码时生效）
@@ -629,14 +629,29 @@ def build_remux_steps(
     extra_audio_lang: str = "",
     src_audio_count: int | None = None,
     timeline_seconds: float = 0.0,
+    audio_tracks: list[int] | None = None,
+    subtitle_tracks: list[int] | None = None,
+    default_audio: int | None = None,
+    default_subtitle: int | None = None,
+    subtitle_codecs: list[str] | None = None,
 ) -> list[CommandStep]:
     """封装（不重编码）成另一个容器。
 
     `extra_audio`：另外引进来的一段音频（MP3/AAC/WAV/M4A…）。
     时长与视频不一致时由 `extra_audio_fill` 决定怎么对齐（全部实测过）：
-      loop  音频短 → `-stream_loop -1` 循环铺满，`-shortest` 收尾
+      loop  音频短 → `-stream_loop -1` 循环铺满，`-t` 收尾
       once  音频短 → `-af apad` 补静音（播放一次后静音）
-      trim  音频长 → 超出的部分被 `-shortest` 截掉
+      trim  音频长 → 超出的部分被 `-t` 截掉
+
+    `audio_tracks` / `subtitle_tracks`：要保留的轨道**类型内相对序号**
+    （0 = 第 1 条，1 = 第 2 条…，即 ffmpeg 的 a:N / s:N）。
+    None = 不指定（音轨沿用旧 `audio_mode`，字幕 = 全不选）；
+    [] = 一条都不要。映射统一写成 `-map 0:a:{i}?`，带 `?` 才能在批量里
+    某个文件没有该条时自动跳过，不至于整批失败。
+
+    `default_audio` / `default_subtitle`：默认轨的相对序号。
+    ⚠️ 这里用的是**输出里的序号**计算出来的——目标轨必须显式设 default，
+    其它轨必须显式清 0，否则源文件的 default 标记会被带过来，出现两个默认轨。
 
     🔴 输入序号：额外音频**排在封面之后**，已有的 `cover_idx` 计算完全不动。
     若插在封面之前，封面会映射到音频那一路。
@@ -665,14 +680,48 @@ def build_remux_steps(
     if extra_audio is not None:
         args += ["-i", str(extra_audio)]
 
+    # ---- 音轨映射 ----
+    # 新旧接口统一成"序号列表"：旧 audio_mode 三个值只是它的语法糖。
+    if audio_tracks is None:
+        if audio_mode == "all":
+            audio_tracks = None          # None = 全部（用 0:a? 一次映射）
+        elif audio_mode == "first":
+            audio_tracks = [0]
+        else:                            # none
+            audio_tracks = []
     args += ["-map", "0:v:0"]
-    if audio_mode == "all":
+    if audio_tracks is None:
         args += ["-map", "0:a?"]
-    elif audio_mode == "first":
-        args += ["-map", "0:a:0?"]
+    else:
+        for i in audio_tracks:
+            args += ["-map", f"0:a:{i}?"]
 
+    # ---- 字幕映射 ----
+    # 内嵌字幕：`subtitle_tracks=None` 保留旧行为（MKV 全留、其它容器不留）；
+    # 传了列表就按序号精确映射 —— 所有容器都映射（以前 MP4/MOV/WebM 静默全丢）。
+    if subtitle_tracks is None:
+        if container == Container.MKV:
+            args += ["-map", "0:s?"]
+    else:
+        # 🔴 图形字幕（PGS / DVD / DVB / XSUB）是图片，mov_text / webvtt 都编不了。
+        # UI 会灰掉它们，但**批量里各文件的字幕编码可能不同**（A 文件 ASS、
+        # B 文件 PGS），UI 只能按第一个文件判断 —— 所以后端必须再挡一次，
+        # 并且给一句人话，别让用户看到 "Subtitle codec xxx is not supported"。
+        if subtitle_codecs and container != Container.MKV:
+            bitmap = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
+            bad = [i for i, (t, c) in enumerate(
+                zip(subtitle_tracks, subtitle_codecs)) if c in bitmap]
+            if bad:
+                raise ValueError(
+                    "图形字幕（PGS / DVD / DVB）只能装在 MKV 里，"
+                    f"{container.value.upper()} 装不下 —— 请改用 MKV 或取消这些字幕轨")
+        for i in subtitle_tracks:
+            args += ["-map", f"0:s:{i}?"]
+
+    # MKV 的附件（字体！）和数据流总是带上：
+    # 附件不是"用户要选的轨道"，ASS 字幕的字体就靠它，丢了字幕样式会垮。
     if container == Container.MKV:
-        args += ["-map", "0:s?", "-map", "0:t?", "-map", "0:d?"]
+        args += ["-map", "0:t?", "-map", "0:d?"]
 
     # 🔴 字幕从输入 #1 开始（源是 #0），封面排在其后 —— 不能把 cover_idx
     # 当成字幕起点，否则有封面时字幕会映射到封面那一路，直接报错。
@@ -710,8 +759,14 @@ def build_remux_steps(
             args += ["-map", "-0:a"]
         args += ["-map", f"{audio_idx}:a:0"]
 
-    if audio_codec == "copy" or audio_mode == "none":
-        args += ["-c:a", "copy"] if audio_mode != "none" else ["-an"]
+    # ---- 音轨编码 ----
+    # 用"实际会不会有音轨"判断，不能只看旧 audio_mode：
+    # 新接口传 [] 时 audio_mode 还是默认的 "all"，按旧写法会写 -c:a copy
+    # 但一条音轨都没映射 —— 虽然 ffmpeg 不报错，但用户看到的命令会误导。
+    have_audio = ((audio_tracks is None) or bool(audio_tracks)) \
+        and audio_mode != "none"
+    if audio_codec == "copy" or not have_audio:
+        args += ["-c:a", "copy"] if have_audio else ["-an"]
     else:
         args += ["-c:a", audio_codec]
         # 🔴 无损编码不接受 -b:a（给了会报错）。先判再拼，不要拼完再删。
@@ -723,6 +778,22 @@ def build_remux_steps(
             args += ["-ar", str(audio_sample_rate)]
         if audio_channels:
             args += ["-ac", str(audio_channels)]
+
+    # ---- 默认音轨 ----
+    # 🔴 必须显式给每一条音轨写 disposition：
+    #   · 目标轨 default
+    #   · 其它轨 0
+    # 只写目标轨的话，源文件里的 default 标记会被带过来 → 输出出现两个默认轨。
+    # 这里的序号是**输出里的音轨序号**（= audio_tracks 里的位置），不是源序号。
+    if default_audio is not None and audio_tracks and audio_mode != "none" \
+            and extra_audio is None:
+        if default_audio not in audio_tracks:
+            raise ValueError(
+                f"build_remux_steps: default_audio={default_audio} 不在 "
+                f"audio_tracks={audio_tracks} 里 —— 不能把没选的轨设成默认")
+        for out_i, src_i in enumerate(audio_tracks):
+            args += [f"-disposition:a:{out_i}",
+                     "default" if src_i == default_audio else "0"]
 
     # 额外音频单独指定编码器与码率。
     #
@@ -743,7 +814,7 @@ def build_remux_steps(
     #   替换 → 第 0 条（源音轨已被 -map -0:a 去掉）
     #   追加 → 排在源的所有音轨之后
     new_idx = 0
-    if extra_audio is not None and audio_mode != "none":
+    if extra_audio is not None and have_audio:
         if extra_audio_replace:
             new_idx = 0
         else:
@@ -774,7 +845,7 @@ def build_remux_steps(
     # 🔴 没有时长就不能生成命令 —— `apad`（补静音）和 `-stream_loop -1`
     # 都是"无限产出"，缺 `-t` 会一直写下去直到磁盘满。实测一次测试写了
     # 781 MB 才被发现。宁可在这里**明确拒绝**，也不要交给 ffmpeg 去失控。
-    if extra_audio is not None and audio_mode != "none":
+    if extra_audio is not None and have_audio:
         if not (timeline_seconds and timeline_seconds > 0):
             raise ValueError(
                 "build_remux_steps: 有额外音频时必须提供 timeline_seconds"
@@ -788,12 +859,44 @@ def build_remux_steps(
             # 追加模式下原声是 copy、新音轨才需要 apad，所以只在它那一路加。
             args += [f"-filter:a:{new_idx}", "apad"]
 
-    if sub_files:
-        sub_codec = "srt" if container in (Container.MKV, Container.WEBM) else "mov_text"
+    # ---- 字幕编码 ----
+    # 🔴 只要**有任何字幕**（内嵌或外挂）就得写 -c:s：
+    # 实测漏掉这一步时 MP4 会报 "Default encoder for format mp4 (codec none)
+    # is probably disabled" —— 它不知道用什么编字幕，直接失败。
+    has_subtitles = bool(sub_files) or bool(subtitle_tracks)
+    if has_subtitles:
+        # 三容器三分支，不能沿用「MKV 和 WEBM 都用 srt」的旧写法：
+        #   MKV      → copy（ASS 特效/字体/定位全保留）
+        #   MP4/MOV  → mov_text（实测可用；ASS 样式会丢）
+        #   WebM     → webvtt（只认这个，给 srt 直接 Conversion failed!）
+        if container == Container.MKV:
+            sub_codec = "copy"
+        elif container == Container.WEBM:
+            sub_codec = "webvtt"
+        else:
+            sub_codec = "mov_text"
         args += ["-c:s", sub_codec]
+
+    if sub_files:
+        # 🔴 外挂字幕的语言元数据序号要偏移：输出里先排内嵌字幕，
+        # 外挂字幕从 len(subtitle_tracks) 开始。漏了会把语言打到别的轨上。
+        offset = len(subtitle_tracks or [])
         for i, _sub in enumerate(sub_files):
             if subtitle_langs and i < len(subtitle_langs) and subtitle_langs[i]:
-                args += [f"-metadata:s:s:{i}", f"language={subtitle_langs[i]}"]
+                args += [f"-metadata:s:s:{offset + i}",
+                         f"language={subtitle_langs[i]}"]
+
+    # ---- 默认字幕 ----
+    # 序号同样是**输出里的字幕序号**（= subtitle_tracks 里的位置）。
+    # 外挂字幕永远排在内嵌之后，不参与默认（不同文件可能没有，会"打开没字幕"）。
+    if default_subtitle is not None and subtitle_tracks:
+        if default_subtitle not in subtitle_tracks:
+            raise ValueError(
+                f"build_remux_steps: default_subtitle={default_subtitle} 不在 "
+                f"subtitle_tracks={subtitle_tracks} 里")
+        for out_i, src_i in enumerate(subtitle_tracks):
+            args += [f"-disposition:s:{out_i}",
+                     "default" if src_i == default_subtitle else "0"]
 
     args += ["-map_metadata", "0"]
     for k, v in (metadata or {}).items():

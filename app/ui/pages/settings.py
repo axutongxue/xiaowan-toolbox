@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QGridLayout,
-                               QHBoxLayout, QHeaderView, QPushButton,
+                               QHBoxLayout, QHeaderView, QMessageBox,
+                               QPushButton,
                                QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QHBoxLayout, QLineEdit, QPushButton, QSpinBox,
                                QWidget)
@@ -80,12 +82,15 @@ class EncoderDialog(QDialog):
 
 class SettingsPage(Page):
     themeChanged = Signal(str)
+    #: 自定义预设被导入 / 清空 —— 压缩页要重建卡片流
+    presetsChanged = Signal()
 
     def __init__(self, ctx, parent=None):
         super().__init__(ctx, "功能设置", "一般保持默认就能用。找不到 ffmpeg 时再来这里指定。")
         self.root.addWidget(self._build_env())
         self.root.addWidget(self._build_output())
         self.root.addWidget(self._build_prefs())
+        self.root.addWidget(self._build_presets())
 
         bar = QWidget()
         bl = QHBoxLayout(bar)
@@ -101,6 +106,9 @@ class SettingsPage(Page):
 
         self.btn_save.clicked.connect(self._save)
         self.btn_reset.clicked.connect(self._reset)
+        # 压缩页里存 / 删预设也会 save_config —— 数量角标跟着变，
+        # 不用等用户手动刷新设置页
+        self.ctx.configChanged.connect(self._refresh_preset_count)
         self._load()
 
     # ------------------------------------------------------------------ #
@@ -252,6 +260,104 @@ class SettingsPage(Page):
         return card
 
     # ------------------------------------------------------------------ #
+    def _build_presets(self) -> QWidget:
+        """自定义预设的导入 / 导出。
+
+        放在设置页而不是压缩页：预设的迁移是"一次性配置动作"，
+        和 ffmpeg 路径、输出目录同一类，不该占压缩页的空间。
+        """
+        card = Card()
+        head = QWidget()
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.addWidget(label("自定义预设", "SectionTitle"))
+        hl.addStretch(1)
+        self.preset_count = Pill("0 个", "ok")
+        hl.addWidget(self.preset_count)
+        card.add(head)
+
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(8)
+        self.btn_preset_export = QPushButton("导出预设…")
+        self.btn_preset_import = QPushButton("导入预设…")
+        rl.addWidget(self.btn_preset_export)
+        rl.addWidget(self.btn_preset_import)
+        rl.addStretch(1)
+        card.add(row)
+
+        card.add(label(
+            "导出把「我的预设」写成一个 JSON 文件，换电脑时导入即可。"
+            "格式坏掉的条目会被跳过并列出原因，不会影响已有预设；重名会自动加序号。",
+            "Hint", wrap=True))
+
+        self.btn_preset_export.clicked.connect(self._export_presets)
+        self.btn_preset_import.clicked.connect(self._import_presets)
+        return card
+
+    def _refresh_preset_count(self) -> None:
+        n = len(self.ctx.config.custom_presets or [])
+        # configChanged 在每次 save_config 都会发（选中预设也会写 last_preset），
+        # 所以这里要幂等：数量没变就不碰控件，免得反复 unpolish/polish。
+        if getattr(self, "_last_preset_count", None) == n:
+            return
+        self._last_preset_count = n
+        self.preset_count.setText(f"{n} 个")
+        self.preset_count.set_kind("ok" if n else "err")
+        self.btn_preset_export.setEnabled(n > 0)
+        self.btn_preset_import.setEnabled(True)
+
+    def _export_presets(self) -> None:
+        from ...core.presets import export_presets_payload
+
+        payload = export_presets_payload(self.ctx.config.custom_presets)
+        if not payload["presets"]:
+            QMessageBox.information(self, "导出预设", "还没有自定义预设可以导出。")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出预设", str(Path.home() / "小丸工具箱-预设.json"),
+            "JSON 文件 (*.json)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "导出预设", f"写入失败：{exc}")
+            return
+        self.env_detail.setText(
+            self.env_detail.text() + f"\n已导出 {len(payload['presets'])} 个预设。")
+
+    def _import_presets(self) -> None:
+        from ...core.presets import import_presets_payload
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入预设", str(Path.home()), "JSON 文件 (*.json)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(self, "导入预设", f"读不出这个文件：{exc}")
+            return
+        merged, errors, imported = import_presets_payload(
+            data, self.ctx.config.custom_presets)
+        if imported == 0:
+            detail = "\n".join(errors[:6]) if errors else "文件里没有可导入的预设。"
+            QMessageBox.warning(self, "导入预设", f"没有导入任何预设。\n\n{detail}")
+            return
+        self.ctx.config.custom_presets = merged
+        self.ctx.save_config()
+        self.presetsChanged.emit()
+        self._refresh_preset_count()
+        msg = f"已导入 {imported} 个预设。"
+        if errors:
+            msg += "\n\n跳过了 %d 项：\n%s" % (len(errors), "\n".join(errors[:6]))
+        QMessageBox.information(self, "导入预设", msg)
+
+    # ------------------------------------------------------------------ #
     def _load(self) -> None:
         cfg = self.ctx.config
         self.ed_ffmpeg.setText(cfg.ffmpeg_path)
@@ -266,6 +372,7 @@ class SettingsPage(Page):
         self.chk_background.setChecked(cfg.background_mode)
         tidx = self.cmb_theme.findData(cfg.theme)
         self.cmb_theme.setCurrentIndex(max(0, tidx))
+        self._refresh_preset_count()
         self._detect(apply=False)
 
     def _pick_file(self, line_edit: QLineEdit, title: str) -> None:
@@ -361,6 +468,8 @@ class SettingsPage(Page):
         cfg.concurrency = 2
         cfg.background_mode = False
         cfg.theme = "light"
+        # 注意：**不**清空 custom_presets —— 「恢复默认」恢复的是设置项，
+        # 预设是用户自己创建的内容（等同文档），不在"恢复默认"的范围里。
         self.ctx.save_config()
         self._load()
         self.themeChanged.emit(cfg.theme)

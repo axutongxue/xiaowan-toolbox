@@ -184,7 +184,11 @@ def build_remux_task(ctx, src: Path, info: MediaInfo | None,
                      extra_audio: Path | None = None,
                      extra_audio_replace: bool = True,
                      extra_audio_fill: str = "loop",
-                     extra_audio_lang: str = "") -> Task:
+                     extra_audio_lang: str = "",
+                     audio_tracks: list[int] | None = None,
+                     subtitle_tracks: list[int] | None = None,
+                     default_audio: int | None = None,
+                     default_subtitle: int | None = None) -> Task:
     cfg = ctx.config
     if suffix is None:
         suffix = cfg.filename_suffix
@@ -206,14 +210,23 @@ def build_remux_task(ctx, src: Path, info: MediaInfo | None,
                           fallback=fallback_cover,
                           drop_source=drop_source_cover)
 
-    # 追加音轨时，新音轨在输出里的序号依赖源的音轨条数 ——
-    # 这个数字必须从 info 里拿，不能让 build_remux_steps 去猜。
-    src_audio_count = len(info.audios) if info else 0
-    # 只保留第一条时源音轨也就 1 条
-    if audio_mode == "first":
-        src_audio_count = min(src_audio_count, 1)
-    elif audio_mode == "none":
-        src_audio_count = 0
+    # 追加音轨时，新音轨在输出里的序号依赖**实际保留下来的音轨条数**。
+    # 新接口用 audio_tracks（按序号选），旧接口用 audio_mode。
+    if audio_tracks is not None:
+        src_audio_count = len(audio_tracks)
+    else:
+        src_audio_count = len(info.audios) if info else 0
+        if audio_mode == "first":
+            src_audio_count = min(src_audio_count, 1)
+        elif audio_mode == "none":
+            src_audio_count = 0
+
+    # 被选中字幕的编码列表（后端要据此拒绝图形字幕 + 转码，见 commands.py）
+    subtitle_codecs: list[str] = []
+    if subtitle_tracks is not None and info is not None:
+        for idx in subtitle_tracks:
+            codec = _stream_codec(info, "subtitle", idx)
+            subtitle_codecs.append(codec)
     # 有额外音频时，输出长度由这个值决定（不能用 -shortest，见 commands.py）
     timeline = info.duration if (extra_audio is not None and info) else 0.0
 
@@ -231,6 +244,11 @@ def build_remux_task(ctx, src: Path, info: MediaInfo | None,
         extra_audio_lang=extra_audio_lang,
         src_audio_count=src_audio_count,
         timeline_seconds=timeline,
+        audio_tracks=audio_tracks,
+        subtitle_tracks=subtitle_tracks,
+        default_audio=default_audio,
+        default_subtitle=default_subtitle,
+        subtitle_codecs=subtitle_codecs,
     )
     return Task(kind=TaskKind.REMUX, src=src, dst=dst, steps=steps, info=info,
                 cover=cover, extra_audio=extra_audio)

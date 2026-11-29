@@ -153,6 +153,9 @@ class MainWindow(QMainWindow):
             self._send_to_compress)
 
         self.settings_page.themeChanged.connect(self._apply_theme)
+        # 设置页导入预设后，压缩页的卡片流要跟着重建
+        self.settings_page.presetsChanged.connect(
+            self.compress_page.reload_custom_presets)
         self.ctx.envChanged.connect(self._refresh_env_badge)
 
         self._restore_geometry()
@@ -334,13 +337,36 @@ class MainWindow(QMainWindow):
         宽度：滚动区关掉了横向滚动条，窗口一旦窄于内容，右侧会被直接裁掉
         （长说明文字、单行参数行的固有最小宽度都不小）。所以把最小宽度顶到
         内容需求，让窗口根本缩不到裁切的程度。
+
+        🔴 **但绝不能超过屏幕可用宽度**。实测事故（2026-11-29）：
+        队列页操作条 8 个控件把内容宽度顶到 1084px，而 1366×768 笔记本
+        在 125% 缩放下**逻辑宽度只有 1093px** —— 窗口几乎占满整屏，
+        边缘拖不动（被 minimumWidth 顶死），拖动时不断重算布局导致界面闪跳。
+        用户的原话是「横幅过大无法调整边缘，拖角落会闪退」。
+
+        内容确实比屏幕宽时，宁可有横向滚动（那一刻的预期行为），
+        也不能把窗口锁死在比屏幕还宽的状态 —— 后者用户连拖都没法拖。
         """
         need_w = self._content_min_width() + self.sidebar.width() + 8
-        if need_w > self.minimumWidth():
-            self.setMinimumWidth(need_w)
+        avail_w = self._available_width()
+        if avail_w:
+            # 留 40px 余量给窗口边框和任务栏，否则会贴死屏边
+            need_w = min(need_w, max(720, avail_w - 40))
+        # 🔴 **直接设成目标值，不能写成 `if need_w > minimumWidth()`**。
+        # 只增不减的话，窗口一旦被撑大就永远降不下来：
+        # 换到更小的屏幕（或用户改了缩放比例）时，旧的偏大值会一直卡着 ——
+        # 实测在 900px 宽的屏幕上最小宽度卡在 980，照样拖不动。
+        self.setMinimumWidth(need_w)
         if self.width() < need_w:
             self.resize(need_w, self.height())
         self._fit_height_to_content()
+
+    def _available_width(self) -> int:
+        """当前屏幕可用宽度（逻辑像素）；拿不到就返回 0 表示不限制。"""
+        screen = self.screen()
+        if screen is None:
+            return 0
+        return screen.availableGeometry().width()
 
     def _fit_height_to_content(self) -> None:
         """窗口高度不足以放下当前页内容时撑高，避免一启动就出现滚动条。

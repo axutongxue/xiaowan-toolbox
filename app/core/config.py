@@ -37,6 +37,10 @@ class AppConfig:
     downmix_merge_layout: str = "auto"    # 合并时的声道布局
     window_geometry: str = ""
 
+    # 自定义预设：[{"id": "cp_xxxxxxxx", "name": "...", "video": {...}}]
+    # 只存自定义的；内置预设仍由 presets.py 的代码定义（版本升级跟着走）
+    custom_presets: list[dict] = field(default_factory=list)
+
     # 高级
     hw_checked: bool = False
     available_encoders: list[str] = field(default_factory=list)

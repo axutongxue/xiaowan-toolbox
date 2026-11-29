@@ -15,7 +15,7 @@ from ...core.task import TaskStatus
 from ...core.utils import (human_duration, human_size, open_in_file_manager,
                            power_off, should_power_off)
 from ..style import palette
-from ..widgets import Card, ProgressDelegate, StatCard, label
+from ..widgets import Card, FlowLayout, ProgressDelegate, StatCard, label
 from .shared import Page
 
 HEADERS = ["文件名", "类型", "进度", "速度", "剩余", "状态", "输出"]
@@ -69,10 +69,13 @@ class QueuePage(Page):
         self.root.addWidget(card, 1)
 
         # ---------------- 操作条 ---------------- #
+        # 🔴 用 FlowLayout 而不是 QHBoxLayout：8 个控件横排的最小宽度是 752px，
+        # QHBoxLayout 会把它当成硬下限，一路汇总成窗口 minimumWidth = 1084px。
+        # 1366×768 笔记本在 125% 缩放下逻辑宽度只有 1093px（几乎贴死），
+        # 窗口占满整屏、边缘拖不动、拖动时界面闪跳 —— 用户实测报的就是这个。
+        # FlowLayout 放不下就换行，宽度不再成为窗口下限。
         bar = QWidget()
-        bl = QHBoxLayout(bar)
-        bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(8)
+        bl = FlowLayout(bar, spacing=8)
         self.btn_start = QPushButton("继续派发任务")
         self.btn_pause = QPushButton("暂停派发")
         self.btn_cancel = QPushButton("取消所选")
@@ -107,9 +110,10 @@ class QueuePage(Page):
         for b in (self.btn_start, self.btn_pause, self.btn_cancel, self.btn_retry,
                   self.btn_clear, self.btn_clearall):
             bl.addWidget(b)
-        bl.addStretch(1)
+        # 原来这中间有个 addStretch(1) 把「关机」和「打开目录」推到右边。
+        # FlowLayout 是换行布局，没有弹性空间的概念（一行放不下就换行），
+        # 所以去掉 stretch —— 换行后它们自然排在新一行。
         bl.addWidget(self.chk_poweroff)
-        bl.addSpacing(8)
         bl.addWidget(self.btn_open)
         self.root.addWidget(bar)
 

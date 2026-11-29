@@ -708,3 +708,314 @@ ROLE_NAME = {
     "BL": "后左", "BR": "后右", "SL": "侧左", "SR": "侧右",
     "BC": "后中", "FLC": "左中", "FRC": "右中",
 }
+
+
+# --------------------------------------------------------------------------- #
+# 自定义预设：存储格式、摘要、导入导出
+# --------------------------------------------------------------------------- #
+#: 名称输入上限。卡片上放不下会自动省略，这个上限只是防止存进一个
+#: 长得离谱的名字（配置文件里一眼看不懂）。
+CUSTOM_PRESET_NAME_MAX = 18
+
+#: 导出文件的标识，导入时用来确认"这确实是本软件的预设文件"
+PRESET_FILE_KIND = "xiaowan-toolbox/presets"
+
+#: 编码器 → 摘要里用的短名
+_CODEC_SHORT = {
+    "libx264": "H.264", "libx265": "H.265", "libsvtav1": "AV1",
+    "libvpx-vp9": "VP9", "copy": "流复制",
+    HW_H264: "H.264 硬件", HW_H265: "H.265 硬件", HW_AV1: "AV1 硬件",
+}
+
+
+def codec_short(codec: str) -> str:
+    """编码器短名（摘要 / 提示用）。硬件具体型号也归到家族名。"""
+    if codec in _CODEC_SHORT:
+        return _CODEC_SHORT[codec]
+    if codec.startswith("h264"):
+        return "H.264 硬件"
+    if codec.startswith("hevc") or codec.startswith("h265"):
+        return "H.265 硬件"
+    if codec.startswith("av1"):
+        return "AV1 硬件"
+    return codec
+
+
+def settings_to_dict(video: VideoSettings) -> dict:
+    """VideoSettings → 可 JSON 序列化的 dict（枚举落成字符串）。"""
+    from dataclasses import asdict
+
+    data = asdict(video)
+    data["rate_mode"] = RateMode(video.rate_mode).value
+    data["container"] = Container(video.container).value
+    return data
+
+
+def settings_from_dict(data) -> VideoSettings:
+    """dict → VideoSettings。坏字段**逐项跳过**，不整条丢弃。
+
+    配置是用户手能改、导入文件是别的电脑来的，任何一项坏了都不该
+    让软件起不来。枚举值不认识时保留默认值。
+    """
+    from dataclasses import fields
+
+    settings = VideoSettings()
+    if not isinstance(data, dict):
+        return settings
+    for f in fields(VideoSettings):
+        if f.name not in data:
+            continue
+        raw = data[f.name]
+        try:
+            if f.name == "rate_mode":
+                setattr(settings, f.name, RateMode(raw))
+            elif f.name == "container":
+                setattr(settings, f.name, Container(raw))
+            elif f.name in ("crf",):
+                setattr(settings, f.name, float(raw))
+            elif f.name in ("bitrate_kbps", "scale_height",
+                            "audio_bitrate_kbps", "audio_channels"):
+                setattr(settings, f.name, int(raw))
+            elif f.name in ("faststart", "keep_metadata"):
+                setattr(settings, f.name, bool(raw))
+            elif f.name == "extra_args":
+                if isinstance(raw, list):
+                    setattr(settings, f.name, [str(x) for x in raw])
+            else:
+                setattr(settings, f.name, str(raw))
+        except (TypeError, ValueError):
+            continue
+    return settings
+
+
+def _audio_summary(video: VideoSettings) -> str:
+    codec = video.audio_codec
+    if codec == "copy":
+        return "音频复制"
+    if codec == "none":
+        return "无音频"
+    kbps = video.audio_bitrate_kbps
+    labels = {
+        "aac": "AAC", "libfdk_aac": "AAC", "libmp3lame": "MP3",
+        "libopus": "Opus", "flac": "FLAC", "alac": "ALAC",
+    }
+    if codec in ("pcm_s16le", "pcm_s24le"):
+        return "PCM"
+    name = labels.get(codec, codec)
+    return f"{name} {kbps}k"
+
+
+def preset_summary(video: VideoSettings) -> str:
+    """卡片上的摘要，从参数生成 —— 用户不用写说明，也永远不会和参数脱节。
+
+    目标宽度 146px、最多 3 行；所以只放"决定了输出长什么样"的项，
+    排序按用户实际关心的顺序：编码器 → 质量 → 速度 → 分辨率 → 容器 → 音频。
+    """
+    if video.codec == "copy":
+        parts = ["流复制", Container(video.container).value.upper()]
+        parts.append(_audio_summary(video))
+        return " · ".join(parts)
+
+    parts = [codec_short(video.codec)]
+    if video.rate_mode == RateMode.BITRATE:
+        parts.append(f"{video.bitrate_kbps} kbps")
+    elif video.rate_mode == RateMode.TWOPASS:
+        parts.append(f"{video.bitrate_kbps} kbps 两遍")
+    else:
+        crf = video.crf
+        parts.append(f"CRF {crf:g}")
+    if video.preset:
+        parts.append(video.preset)
+    if video.scale_height:
+        parts.append(f"{video.scale_height}p")
+    if video.fps:
+        parts.append(_fps_text(video.fps))
+    parts.append(Container(video.container).value.upper())
+    parts.append(_audio_summary(video))
+    if video.pix_fmt == "yuv420p10le":
+        parts.append("10bit")
+    return " · ".join(parts)
+
+
+def _scale_text(height: int) -> str:
+    return f"{height}p" if height else "原始分辨率"
+
+
+def _fps_text(fps: str) -> str:
+    if not fps:
+        return "原始帧率"
+    if "/" in fps:
+        num, _, den = fps.partition("/")
+        try:
+            value = int(num) / int(den)
+        except (ValueError, ZeroDivisionError):
+            return fps
+        return f"{value:.3f}".rstrip("0").rstrip(".") + "fps"
+    return fps + "fps"
+
+
+def settings_diff(old: VideoSettings, new: VideoSettings) -> str:
+    """人话描述两组参数差在哪（最多两条，多了只说"等 N 项"）。
+
+    脏状态提示条上显示，让用户知道"我到底改了什么导致它不再是预设值"。
+    """
+    diffs: list[str] = []
+    if codec_short(old.codec) != codec_short(new.codec):
+        diffs.append(f"编码器 {codec_short(old.codec)} → {codec_short(new.codec)}")
+    # 只有"质量模式/码率"真的变了才提 CRF：从「指定码率」预设切到 CRF 预设时，
+    # 两边 crf 字段可能恰好都是 23，写「CRF 23 → 23」等于说废话。
+    if old.rate_mode != new.rate_mode:
+        if new.rate_mode == RateMode.BITRATE:
+            diffs.append(f"改为指定码率 {new.bitrate_kbps} kbps")
+        else:
+            diffs.append(f"改为恒定质量 CRF {new.crf:g}")
+    elif old.rate_mode == RateMode.BITRATE:
+        if old.bitrate_kbps != new.bitrate_kbps:
+            diffs.append(f"码率 {old.bitrate_kbps} → {new.bitrate_kbps} kbps")
+    elif old.crf != new.crf:
+        diffs.append(f"CRF {old.crf:g} → {new.crf:g}")
+    if old.preset != new.preset:
+        diffs.append(f"编码速度 {old.preset} → {new.preset}")
+    if old.scale_height != new.scale_height:
+        diffs.append(f"分辨率 {_scale_text(old.scale_height)} → "
+                     f"{_scale_text(new.scale_height)}")
+    if old.fps != new.fps:
+        diffs.append(f"帧率 {_fps_text(old.fps)} → {_fps_text(new.fps)}")
+    if old.container != new.container:
+        diffs.append(f"容器 {Container(old.container).value.upper()} → "
+                     f"{Container(new.container).value.upper()}")
+    if (old.audio_codec, old.audio_bitrate_kbps) != \
+            (new.audio_codec, new.audio_bitrate_kbps):
+        diffs.append("音频设置")
+    if old.pix_fmt != new.pix_fmt:
+        diffs.append("色深")
+    if not diffs:
+        return "参数已修改"
+    if len(diffs) > 2:
+        return "、".join(diffs[:2]) + f" 等 {len(diffs)} 项"
+    return "、".join(diffs)
+
+
+def build_custom_preset(name: str, video: VideoSettings,
+                        preset_id: str) -> dict:
+    """拼一条存进 config 的自定义预设记录。"""
+    return {"id": preset_id, "name": name.strip(),
+            "video": settings_to_dict(video)}
+
+
+def custom_presets_from_config(raw) -> list[Preset]:
+    """config 里的 list[dict] → list[Preset]（key = custom:<id>）。
+
+    坏项跳过：id/name 缺失、video 不是 dict 都算坏项。重复 id 只留第一个。
+    """
+    out: list[Preset] = []
+    seen: set[str] = set()
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        preset_id = str(item.get("id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        video = item.get("video")
+        if not preset_id or not name or not isinstance(video, dict):
+            continue
+        if preset_id in seen:
+            continue
+        seen.add(preset_id)
+        settings = settings_from_dict(video)
+        out.append(Preset(key=f"custom:{preset_id}", name=name,
+                          tagline="我的", detail=preset_summary(settings),
+                          video=settings))
+    return out
+
+
+def used_preset_names(custom_raw) -> set[str]:
+    """已占用的名称：所有内置名称 + 现有自定义名称。"""
+    names = {p.name for p in PRESETS}
+    if isinstance(custom_raw, list):
+        for item in custom_raw:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                if name:
+                    names.add(name)
+    return names
+
+
+
+
+def unique_preset_name(base: str, taken: set[str]) -> str:
+    """给重名项找一个不冲突的名字：`名字` → `名字 2` → `名字 3`…
+
+    导入时用。不静默丢弃、也不覆盖 —— 覆盖会毁掉用户已有的预设。
+    """
+    base = base.strip() or "预设"
+    if base not in taken:
+        return base
+    idx = 2
+    while True:
+        cand = f"{base} {idx}"
+        if cand not in taken:
+            return cand
+        idx += 1
+
+
+def export_presets_payload(custom_raw) -> dict:
+    """导出文件内容。只包含自定义预设，内置的跟着软件版本走、不该被导出。"""
+    presets = []
+    if isinstance(custom_raw, list):
+        for item in custom_raw:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            video = item.get("video")
+            if not name or not isinstance(video, dict):
+                continue
+            presets.append({"name": name,
+                            "video": settings_to_dict(settings_from_dict(video))})
+    return {"kind": PRESET_FILE_KIND, "version": 1, "presets": presets}
+
+
+def import_presets_payload(data, existing_raw) -> tuple[list[dict], list[str], int]:
+    """导入预设：合并到现有自定义列表。
+
+    返回 (新的完整列表, 错误信息列表, 成功导入数量)。
+    规则：
+      · 接受两种格式：本软件导出的 {kind, presets:[...]}，或裸的 [...] 列表
+      · 每一项必须 name 非空、video 是 dict；坏项跳过并记一条错误
+      · 重名自动加 " 2/3…" 后缀 —— 不覆盖、不静默丢弃
+      · 新 id 由 uuid 生成，避免和现有/其他机器的 id 撞
+    """
+    import uuid
+
+    errors: list[str] = []
+    if isinstance(data, dict):
+        raw_items = data.get("presets")
+        if not isinstance(raw_items, list):
+            return list(existing_raw or []), ["文件里没有 presets 列表"], 0
+    elif isinstance(data, list):
+        raw_items = data
+    else:
+        return list(existing_raw or []), ["无法识别的文件格式"], 0
+
+    merged = [dict(x) for x in (existing_raw or []) if isinstance(x, dict)]
+    taken = used_preset_names(merged)
+    imported = 0
+    for i, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            errors.append(f"第 {i + 1} 项不是对象，已跳过")
+            continue
+        name = str(item.get("name") or "").strip()
+        video = item.get("video")
+        if not name:
+            errors.append(f"第 {i + 1} 项没有名称，已跳过")
+            continue
+        if not isinstance(video, dict):
+            errors.append(f"「{name}」没有参数数据，已跳过")
+            continue
+        name = unique_preset_name(name[:CUSTOM_PRESET_NAME_MAX], taken)
+        taken.add(name)
+        merged.append(build_custom_preset(name, settings_from_dict(video),
+                                          uuid.uuid4().hex[:8]))
+        imported += 1
+    return merged, errors, imported

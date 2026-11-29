@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QMenu,
                                QPushButton, QVBoxLayout, QWidget)
 
@@ -185,17 +185,30 @@ class PresetFlowRow(QWidget):
         chip.setFixedSize(QSize(self.CHIP_W, self.CHIP_H))
         chip.show()
         self._chips.append(chip)
-        self._relayout(self.width())
+        self._relayout(self.width(), force=True)
+
+    def clearChips(self) -> None:
+        """清空全部卡片（含隐藏的加号卡）。
+
+        自定义预设增删后整条流要重排 —— 单张插入要处理"加号必须永远
+        在最后"，直接重建列表最简单，卡的数量在几十张的量级、开销可忽略。
+        """
+        for chip in self._chips:
+            chip.setParent(None)
+            chip.deleteLater()
+        self._chips = []
+        self._cols = 0
+        self.setMinimumHeight(0)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._relayout(event.size().width())
 
-    def _relayout(self, w: int) -> None:
+    def _relayout(self, w: int, force: bool = False) -> None:
         if not self._chips or w <= 0:
             return
         cols = max(1, (w + self.GAP) // (self.CHIP_W + self.GAP))
-        if cols == self._cols:
+        if cols == self._cols and not force:
             return
         self._cols = cols
         for i, chip in enumerate(self._chips):
@@ -219,11 +232,17 @@ class PresetChip(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(preset.detail)
         self.setFixedSize(QSize(PresetFlowRow.CHIP_W, PresetFlowRow.CHIP_H))
+        #: 参数被改过、已不是预设原值 —— 右下角画一个橙点
+        self.dirty = False
+
+    def set_dirty(self, dirty: bool) -> None:
+        if self.dirty != dirty:
+            self.dirty = dirty
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
         pal = palette()
-        checked = self.isChecked()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -276,6 +295,66 @@ class PresetChip(QPushButton):
         for line in _wrap(self.preset.detail, fm3, w, 3):
             p.drawText(pad, y, line)
             y += 14
+
+        # 脏标记：右下角一个橙点。只给自定义预设用（内置预设点不点都是原值，
+        # 但参数被改后同样不再等于内置值 —— 所以实际上也显示，见 compress.py）
+        if self.dirty:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(pal["warn"]))
+            p.drawEllipse(self.width() - 13, self.height() - 13, 7, 7)
+        p.end()
+
+
+class AddPresetChip(QPushButton):
+    """流末尾的「＋ 新建预设」虚线卡：外观与预设卡同尺寸。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("AddPresetChip")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("把当前「编码参数」存成一个预设，以后一键调用")
+        self.setFixedSize(QSize(PresetFlowRow.CHIP_W, PresetFlowRow.CHIP_H))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        pal = palette()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # 虚线边框（QSS 画不出真正的虚线矩形，只能手绘）
+        pen = QPen(QColor(pal["border_strong"]))
+        pen.setWidthF(1.0)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        pen.setDashPattern([4, 3])
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 9, 9)
+
+        # ＋ 新建预设 / 保存当前参数
+        f = QFont()
+        f.setPointSize(15)
+        p.setFont(f)
+        p.setPen(QColor(pal["text_dim"]))
+        plus = "+"
+        fm = p.fontMetrics()
+        p.drawText((self.width() - fm.horizontalAdvance(plus)) // 2, 30, plus)
+
+        f2 = QFont()
+        f2.setPointSize(9)
+        f2.setBold(True)
+        p.setFont(f2)
+        p.setPen(QColor(pal["text_dim"]))
+        fm2 = p.fontMetrics()
+        text = "新建预设"
+        p.drawText((self.width() - fm2.horizontalAdvance(text)) // 2, 50, text)
+
+        f3 = QFont()
+        f3.setPointSize(8)
+        p.setFont(f3)
+        p.setPen(QColor(pal["text_faint"]))
+        fm3 = p.fontMetrics()
+        sub = "保存当前参数"
+        p.drawText((self.width() - fm3.horizontalAdvance(sub)) // 2, 64, sub)
         p.end()
 
 

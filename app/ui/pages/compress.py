@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import uuid
+
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
-                               QInputDialog, QLabel, QMenu,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog,
+                               QInputDialog, QLabel, QLineEdit, QMenu,
+                               QMessageBox,
                                QDoubleSpinBox, QFrame, QGridLayout,
                                QHBoxLayout, QPushButton, QRadioButton, QScrollArea,
                                QSizePolicy, QSlider,
@@ -17,19 +20,24 @@ from ...core.commands import (SAMPLE_SECONDS, SAMPLE_SECONDS_OPTIONS,
                              truncated_info)
 from ...core.pipeline import build_compress_task
 from ...core.presets import (AUDIO_CODEC_OPTIONS, CONTAINER_LABEL,
+                             CUSTOM_PRESET_NAME_MAX,
                              FPS_CUSTOM_LABEL, FPS_OPTIONS,
-                             PIX_FMT_OPTIONS, PRESETS, PRESETS_BY_KEY,
+                             PIX_FMT_OPTIONS, PRESETS,
                              SCALE_OPTIONS, TUNE_OPTIONS,
                              X264_PRESETS, Container, Preset, RateMode,
-                             VideoSettings, codec_available, codec_labels,
-                             is_hw_encoder, resolve_codec, ten_bit_note)
+                             VideoSettings, build_custom_preset, codec_available,
+                             codec_labels, custom_presets_from_config,
+                             is_hw_encoder, preset_summary, resolve_codec,
+                             settings_diff, settings_to_dict, ten_bit_note,
+                             used_preset_names)
 from ...core.quality import assess, describe as describe_quality
 from ...core.size_budget import (Feasibility, container_overhead,
                                  describe_budget, estimate_output_bytes, solve)
 from ...core.size_service import build_size_task
 from ...core.utils import VIDEO_EXTS, human_size
 from ..widgets import Card, Combo, FileArea, label
-from .shared import ActionBar, OutputRow, Page, PresetChip, make_file_toolbar
+from .shared import (ActionBar, AddPresetChip, OutputRow, Page, PresetChip,
+                     PresetFlowRow, make_file_toolbar)
 
 MODE_ITEMS = [
     (RateMode.CRF, "恒定质量 CRF（推荐）"),
@@ -467,6 +475,78 @@ class _TabBar(QWidget):
         self.changed.emit(index)
 
 
+class SavePresetDialog(QDialog):
+    """保存为预设：只问一个名字，右边实时预览卡片最终样子。
+
+    摘要从当前参数自动生成 —— 用户不需要写说明，也不会出现
+    「三个月后改了参数、说明还在说谎」。重名（含内置名）直接禁用保存。
+    """
+
+    def __init__(self, video: VideoSettings, taken: set[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("保存为预设")
+        self.setMinimumWidth(430)
+        self._taken = set(taken)
+        self._video = video
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(8)
+
+        lay.addWidget(label("预设名称", "Hint"))
+        self.edit = QLineEdit()
+        self.edit.setMaxLength(CUSTOM_PRESET_NAME_MAX)
+        self.edit.setPlaceholderText("例如：B站投稿")
+        lay.addWidget(self.edit)
+        self.lbl_hint = label(
+            f"最多 {CUSTOM_PRESET_NAME_MAX} 个字符；卡片放不下时会自动省略，"
+            "下面就是最终样子。", "Hint", wrap=True)
+        lay.addWidget(self.lbl_hint)
+
+        lay.addSpacing(6)
+        lay.addWidget(label("卡片预览（摘要自动生成）", "Hint"))
+        self.preview = PresetChip(Preset(key="", name="", tagline="我的",
+                                         detail=preset_summary(video),
+                                         video=video))
+        lay.addWidget(self.preview)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_ok = QPushButton("保存")
+        self.btn_ok.setObjectName("Primary")
+        foot.addWidget(self.btn_cancel)
+        foot.addWidget(self.btn_ok)
+        lay.addLayout(foot)
+
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_ok.clicked.connect(self.accept)
+        self.edit.textChanged.connect(self._on_text_changed)
+        self._on_text_changed(self.edit.text())
+        self.edit.setFocus()
+
+    def preset_name(self) -> str:
+        return self.edit.text().strip()
+
+    def _on_text_changed(self, text: str) -> None:
+        name = text.strip()
+        self.preview.preset.name = name or "预设名称"
+        self.preview.update()
+        duplicate = name in self._taken
+        self.btn_ok.setEnabled(bool(name) and not duplicate)
+        if duplicate:
+            self.lbl_hint.setText(f"已有同名预设「{name}」，换一个名字"
+                                  "（内置预设的名称也不能占用）")
+            self.lbl_hint.setObjectName("Danger")
+        else:
+            self.lbl_hint.setText(
+                f"最多 {CUSTOM_PRESET_NAME_MAX} 个字符；卡片放不下时会自动省略，"
+                "下面就是最终样子。")
+            self.lbl_hint.setObjectName("Hint")
+        self.lbl_hint.style().unpolish(self.lbl_hint)
+        self.lbl_hint.style().polish(self.lbl_hint)
+
+
 class CompressPage(Page):
     requestQueue = Signal()
 
@@ -476,6 +556,14 @@ class CompressPage(Page):
         self._loading = False
         self._quality = None       # 最近一次画质评估结果（QualityAssessment）
         self._page_heights = {}    # 各页签的内容高度缓存，用于取最大值
+        # 自定义预设（从 config 读；保存 / 删除 / 导入后都要重新赋值）
+        self._custom_presets = custom_presets_from_config(
+            ctx.config.custom_presets)
+        self._active_preset_key = ""      # 当前选中的预设 key（脏检测用）
+        self._active_baseline: VideoSettings | None = None
+        #: 正在往控件里写预设值 —— 期间控件信号会疯狂触发，
+        #: 不能把这当成"用户改了参数"，否则一点预设就先闪出一个橙点。
+        self._applying_preset = False
 
         # ---------------- 文件 ---------------- #
         from ..widgets import FileTable
@@ -491,6 +579,10 @@ class CompressPage(Page):
         tab_row.setContentsMargins(0, 0, 0, 0)
         tab_row.addWidget(self.tab_bar)
         tab_row.addStretch(1)      # 轨道只包住按钮，其余留给空白
+        # 右键管理入口的发现性说明：只在有自定义预设时显示
+        self.lbl_preset_hint = label("右键自定义预设可重命名 / 删除", "Hint")
+        self.lbl_preset_hint.setVisible(False)
+        tab_row.addWidget(self.lbl_preset_hint)
         self.root.addLayout(tab_row)
 
         self.content_stack = QStackedWidget()
@@ -547,12 +639,26 @@ class CompressPage(Page):
         self.bar.layout().insertWidget(self.bar.layout().count() - 1, self.btn_sample)
         self.root.addWidget(self.bar)
 
+        # 编码参数卡标题栏右侧的「保存为预设…」入口（第二个入口）
+        self.btn_save_preset.clicked.connect(self._save_preset_dialog)
+
         self.table.filesChanged.connect(self._update_estimate)
         self.table.filesChanged.connect(self._refresh_sample_button)
         self.table.filesChanged.connect(self._refresh_fps_labels)
-        self._select_preset("balanced")
+        self._select_preset(self._restore_preset_key())
         self._update_estimate()
         self._refresh_fps_labels()
+
+    def _restore_preset_key(self) -> str:
+        """启动时恢复上次的预设（内置或自定义）；找不到了回落 balanced。
+
+        `last_preset` 以前只写不读 —— 每次启动都硬编码 balanced，
+        用户刚存的预设像没生效。现在真正恢复它。
+        """
+        key = (self.ctx.config.last_preset or "").strip()
+        if key and self._preset_by_key(key) is not None:
+            return key
+        return "balanced"
 
     # ------------------------------------------------------------------ #
     # 页签
@@ -1174,42 +1280,323 @@ class CompressPage(Page):
         lay.setSpacing(7)
         # 不再放「按常用预设」区块标题：上方页签已经写了，重复
 
-        from .shared import PresetFlowRow
-
-        flow = PresetFlowRow()
+        self._preset_flow = PresetFlowRow()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFixedHeight(PresetFlowRow.CHIP_H + 2)
-        flow.heightChanged.connect(
+        self._preset_flow.heightChanged.connect(
             lambda h: scroll.setFixedHeight(h + 2))
+        self._preset_scroll = scroll
 
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self._chips: dict[str, PresetChip] = {}
+        self._rebuild_preset_chips()
 
-        for preset in PRESETS:
-            chip = PresetChip(preset)
-            chip.clicked.connect(lambda _=False, key=preset.key: self._select_preset(key))
-            self._group.addButton(chip)
-            self._chips[preset.key] = chip
-            flow.addChip(chip)
-
-        scroll.setWidget(flow)
+        scroll.setWidget(self._preset_flow)
         lay.addWidget(scroll)
+
+        # 脏状态提示条：选中「我的」预设后参数又被改了才出现。
+        # 默认隐藏 —— 正常路径上不该多一行东西。
+        self.dirty_bar = QWidget()
+        self.dirty_bar.setObjectName("PresetDirtyBar")
+        self.dirty_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        dl = QHBoxLayout(self.dirty_bar)
+        dl.setContentsMargins(10, 5, 10, 5)
+        dl.setSpacing(10)
+        self.dirty_text = label("", "PresetDirtyText")
+        dl.addWidget(self.dirty_text, 1)
+        self.btn_preset_update = QPushButton("更新此预设")
+        self.btn_preset_update.setObjectName("PresetUpdateLink")
+        self.btn_preset_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preset_reset = QPushButton("还原为预设值")
+        self.btn_preset_reset.setObjectName("PresetResetLink")
+        self.btn_preset_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        dl.addWidget(self.btn_preset_update)
+        dl.addWidget(self.btn_preset_reset)
+        self.btn_preset_update.clicked.connect(self._update_active_preset)
+        self.btn_preset_reset.clicked.connect(self._revert_to_active_preset)
+        self.dirty_bar.setVisible(False)
+        lay.addWidget(self.dirty_bar)
         return holder
 
-    def _select_preset(self, key: str) -> None:
-        preset: Preset | None = PRESETS_BY_KEY.get(key)
+    # ------------------------------------------------------------------ #
+    # 自定义预设
+    # ------------------------------------------------------------------ #
+    def _all_presets(self) -> list[Preset]:
+        """内置 + 自定义（顺序 = 卡片顺序，内置永远在前）。"""
+        return list(PRESETS) + list(self._custom_presets)
+
+    def _preset_by_key(self, key: str) -> Preset | None:
+        for preset in self._all_presets():
+            if preset.key == key:
+                return preset
+        return None
+
+    def _rebuild_preset_chips(self) -> None:
+        """整条流重建：内置 → 自定义 → 加号。
+
+        重建而不是单张插入：加号必须永远在最后，单张插入要处理各种位置；
+        卡片数量在几十张的量级，整体重建的开销可以忽略。
+        """
+        keep = getattr(self, "_active_preset_key", "")
+        self._preset_flow.clearChips()
+        old_group = getattr(self, "_group", None)
+        if old_group is not None:
+            old_group.deleteLater()
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._chips = {}
+
+        for preset in self._all_presets():
+            chip = PresetChip(preset)
+            chip.clicked.connect(
+                lambda _=False, key=preset.key: self._select_preset(key))
+            if preset.key.startswith("custom:"):
+                chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                chip.customContextMenuRequested.connect(
+                    lambda pos, c=chip: self._preset_menu(c, pos))
+            self._group.addButton(chip)
+            self._chips[preset.key] = chip
+            self._preset_flow.addChip(chip)
+
+        add = AddPresetChip()
+        add.clicked.connect(self._save_preset_dialog)
+        self._preset_flow.addChip(add)
+        self._add_chip = add
+
+        if keep and keep in self._chips:
+            self._chips[keep].setChecked(True)
+        self._refresh_preset_hint()
+        if hasattr(self, "content_stack"):
+            QTimer.singleShot(0, self._settle_stack_size)
+
+    def _refresh_preset_hint(self) -> None:
+        """页签右侧那句「右键…」只在真的存在自定义预设时出现。"""
+        hint = getattr(self, "lbl_preset_hint", None)
+        if hint is not None:
+            hint.setVisible(bool(self._custom_presets))
+
+    def _save_preset_dialog(self) -> None:
+        dlg = SavePresetDialog(self.current_settings(),
+                               used_preset_names(self.ctx.config.custom_presets),
+                               self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = dlg.preset_name()
+        if not name:
+            return
+        preset_id = uuid.uuid4().hex[:8]
+        record = build_custom_preset(name, self.current_settings(), preset_id)
+        self.ctx.config.custom_presets.append(record)
+        self.ctx.save_config()
+        self._custom_presets = custom_presets_from_config(
+            self.ctx.config.custom_presets)
+        self._rebuild_preset_chips()
+        self._select_preset(f"custom:{preset_id}")
+        self.bar.set_hint(f"已保存预设「{name}」")
+
+    def _build_preset_menu(self, key: str) -> QMenu:
+        """构造右键菜单（单独拆出来，方便测试检查各项状态）。"""
+        preset = self._preset_by_key(key)
+        menu = QMenu(self)
+        if preset is None:
+            return menu
+        current = self.current_settings()
+        act_update = menu.addAction("更新为当前参数")
+        act_update.setEnabled(current != preset.video)
+        menu.addSeparator()
+        act_rename = menu.addAction("重命名…")
+        act_delete = menu.addAction("删除…")
+
+        act_update.triggered.connect(lambda: self._update_preset(key))
+        act_rename.triggered.connect(lambda: self._rename_preset(key))
+        act_delete.triggered.connect(lambda: self._delete_preset(key))
+        return menu
+
+    def _preset_menu(self, chip: PresetChip, pos: QPoint) -> None:
+        """自定义预设的右键菜单：更新 / 重命名 / 删除。"""
+        menu = self._build_preset_menu(chip.preset.key)
+        if menu.isEmpty():
+            return
+        menu.exec(chip.mapToGlobal(pos))
+
+    def _update_active_preset(self) -> None:
+        key = getattr(self, "_active_preset_key", "")
+        if key.startswith("custom:"):
+            self._update_preset(key, silent=False)
+
+    def _revert_to_active_preset(self) -> None:
+        key = getattr(self, "_active_preset_key", "")
+        if key:
+            self._select_preset(key, save_last=False)
+
+    def _update_preset(self, key: str, silent: bool = True) -> None:
+        """把当前参数写回自定义预设（显式动作，绝不自动）。"""
+        preset = self._preset_by_key(key)
+        if preset is None or not key.startswith("custom:"):
+            return
+        preset_id = key.split(":", 1)[1]
+        video = self.current_settings()
+        for item in self.ctx.config.custom_presets:
+            if isinstance(item, dict) and item.get("id") == preset_id:
+                item["video"] = settings_to_dict(video)
+                break
+        self.ctx.save_config()
+        self._custom_presets = custom_presets_from_config(
+            self.ctx.config.custom_presets)
+        updated = self._preset_by_key(key)
+        chip = self._chips.get(key)
+        if chip is not None and updated is not None:
+            chip.preset = updated
+            chip.setToolTip(updated.detail)
+            chip.set_dirty(False)
+            chip.update()
+        # 🔴 基准也要跟着换：否则脏检测还拿旧参数比，提示条永远收不起来
+        if key == getattr(self, "_active_preset_key", ""):
+            self._active_baseline = self.current_settings()
+        if not silent:
+            self.bar.set_hint(f"已更新预设「{preset.name}」")
+        self._update_preset_dirty()
+
+    def _rename_preset(self, key: str) -> None:
+        preset = self._preset_by_key(key)
+        if preset is None:
+            return
+        name, ok = QInputDialog.getText(
+            self, "重命名预设", "预设名称：", QLineEdit.EchoMode.Normal,
+            preset.name)
+        if not ok:
+            return
+        name = name.strip()[:CUSTOM_PRESET_NAME_MAX]
+        if not name:
+            return
+        taken = used_preset_names(self.ctx.config.custom_presets)
+        taken.discard(preset.name)
+        if name in taken:
+            QMessageBox.warning(self, "重命名预设",
+                                f"已有同名预设「{name}」，换一个名字。")
+            return
+        preset_id = key.split(":", 1)[1]
+        for item in self.ctx.config.custom_presets:
+            if isinstance(item, dict) and item.get("id") == preset_id:
+                item["name"] = name
+                break
+        self.ctx.save_config()
+        self._custom_presets = custom_presets_from_config(
+            self.ctx.config.custom_presets)
+        self._rebuild_preset_chips()
+
+    def _delete_preset(self, key: str) -> None:
+        preset = self._preset_by_key(key)
+        if preset is None:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("删除预设")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"删除预设「{preset.name}」？")
+        box.setInformativeText("不会删除任何已生成的文件；当前参数也不会跟着变。")
+        yes = box.addButton("删除", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        preset_id = key.split(":", 1)[1]
+        self.ctx.config.custom_presets = [
+            item for item in self.ctx.config.custom_presets
+            if not (isinstance(item, dict) and item.get("id") == preset_id)
+        ]
+        self.ctx.save_config()
+        self._custom_presets = custom_presets_from_config(
+            self.ctx.config.custom_presets)
+        # 删掉的正是当前选中的：参数保持原样，只是不再有"预设基准"
+        if getattr(self, "_active_preset_key", "") == key:
+            self._active_preset_key = ""
+            self._active_baseline = None
+            self.dirty_bar.setVisible(False)
+        self._rebuild_preset_chips()
+        self._update_preset_dirty()
+
+    def reload_custom_presets(self) -> None:
+        """设置页导入 / 恢复默认后调用：重建卡片流。"""
+        self._custom_presets = custom_presets_from_config(
+            self.ctx.config.custom_presets)
+        keep = getattr(self, "_active_preset_key", "")
+        if keep.startswith("custom:") and self._preset_by_key(keep) is None:
+            self._active_preset_key = ""
+            self._active_baseline = None
+            self.dirty_bar.setVisible(False)
+        self._rebuild_preset_chips()
+        if keep in self._chips:
+            self._chips[keep].setChecked(True)
+
+    def _update_preset_dirty(self) -> None:
+        """参数一变就核对：还是不是所选预设的原值？
+
+        只在「选中的是预设卡」时有意义。参数被改过 → 卡片橙点 + 提示条。
+        比较的是 VideoSettings 整体（纯内存字段比较，代价可忽略）。
+        """
+        key = getattr(self, "_active_preset_key", "")
+        baseline = getattr(self, "_active_baseline", None)
+        bar = getattr(self, "dirty_bar", None)
+        if bar is None or getattr(self, "_applying_preset", False):
+            return
+        if not key or baseline is None:
+            bar.setVisible(False)
+            for chip in self._chips.values():
+                chip.set_dirty(False)
+            return
+        current = self.current_settings()
+        changed = current != baseline
+        chip = self._chips.get(key)
+        custom = key.startswith("custom:")
+        # 脏点只挂在自定义预设上：内置预设「参数被改」是常态（用户本来就会
+        # 调参），每点一下就留个橙点等于给所有用户添噪音；而且内置值不可
+        # 更新、不可还原成"改过的内置"，标了也没有后续动作。
+        if chip is not None:
+            chip.set_dirty(changed and custom)
+        if not changed:
+            bar.setVisible(False)
+            return
+        preset = self._preset_by_key(key)
+        name = preset.name if preset else "预设"
+        self.dirty_text.setText(f"「{name}」的参数已修改（{settings_diff(baseline, current)}）")
+        self.btn_preset_update.setText("更新此预设")
+        self.btn_preset_update.setVisible(custom)
+        self.btn_preset_reset.setVisible(custom)
+        bar.setVisible(custom)
+
+    def _select_preset(self, key: str, save_last: bool = True) -> None:
+        preset: Preset | None = self._preset_by_key(key)
         chip = self._chips.get(key)
         if chip:
             chip.setChecked(True)
         if not preset:
             return
+        # 🔴 先立"正在应用"的旗子：_apply_settings 会逐个 setValue/setCurrentIndex，
+        # 每个都触发 _update_estimate → _update_preset_dirty，而那时 baseline
+        # 还是旧值，会误判成"用户改了参数"。
+        self._applying_preset = True
+        try:
+            self._apply_settings(preset.video)
+        finally:
+            self._applying_preset = False
+        self._active_preset_key = key
+        # 基准取"实际落到控件里的值"，不是 preset.video 原文：
+        # 预设里的硬件编码器在本机不可用时，_codec_usable_or_base 会回退软编，
+        # 拿原文当基准会让卡片一选中就永远显示"已修改"。
+        self._active_baseline = self.current_settings()
+        if save_last:
+            self.ctx.config.last_preset = key
+            self.ctx.save_config()
+        self._update_preset_dirty()
+        self._update_estimate()
 
-        s = preset.video
+    def _apply_settings(self, s: VideoSettings) -> None:
+        """把一组参数写进界面控件。内置 / 自定义预设共用这一条路径。"""
         panel = self._panel
         panel.show()
         if s.codec == "copy":
@@ -1223,7 +1610,6 @@ class CompressPage(Page):
             # 色深同样回默认：流复制不碰像素格式
             self._set_combo(self.cmb_pixfmt, s.pix_fmt or "")
             self._mode_index(0)
-            self._update_estimate()
             return
 
         idx = self.cmb_codec.findData(s.codec)
@@ -1243,16 +1629,26 @@ class CompressPage(Page):
         self.spin_audio_br.setValue(s.audio_bitrate_kbps)
         self._set_combo(self.cmb_container, s.container.value)
         self._set_combo(self.cmb_pixfmt, s.pix_fmt or "")
-        self.ctx.config.last_preset = key
-        self.ctx.save_config()
-        self._update_estimate()
 
     # ------------------------------------------------------------------ #
     # 参数区
     # ------------------------------------------------------------------ #
     def _build_params(self) -> QWidget:
         card = Card()
-        card.add(label("编码参数", "SectionTitle"))
+
+        # 标题行：左边「编码参数」，右边「保存为预设…」（把当前这组参数存起来）。
+        # 入口放在这里而不是别处：用户刚调完参数，视线就落在这一行。
+        head = QWidget()
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        hl.addWidget(label("编码参数", "SectionTitle"))
+        hl.addStretch(1)
+        self.btn_save_preset = QPushButton("保存为预设…")
+        self.btn_save_preset.setObjectName("Ghost")
+        self.btn_save_preset.setCursor(Qt.CursorShape.PointingHandCursor)
+        hl.addWidget(self.btn_save_preset)
+        card.add(head)
 
         # 编码器
         self.cmb_codec = Combo()
@@ -1655,6 +2051,9 @@ class CompressPage(Page):
         if self._current_tab() == "size":
             self._update_size_estimate()
             return
+
+        # 预设脏检测也走这个统一出口（所有参数控件的信号最终都汇到这里）
+        self._update_preset_dirty()
 
         self.bar.button.setText("开始压缩")
         settings = self.current_settings()

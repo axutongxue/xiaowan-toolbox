@@ -10,8 +10,8 @@ from PySide6.QtCore import (QEvent, QEasingCurve, QObject, QPoint,
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
                                QFrame, QGraphicsDropShadowEffect, QHBoxLayout,
-                               QHeaderView, QLabel, QListView, QSizePolicy,
-                               QStyledItemDelegate, QTableWidget,
+                               QHeaderView, QLabel, QLayout, QListView,
+                               QSizePolicy, QStyledItemDelegate, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..core.ffmpeg import MediaInfo, probe
@@ -235,6 +235,122 @@ class Combo(QComboBox):
                 self.hidePopup()
                 return
         super().keyPressEvent(event)
+
+
+class FlowLayout(QLayout):
+    """自动换行的横向布局：一行放不下就把剩下的挤到下一行。
+
+    🔴 为什么需要它：`QHBoxLayout` 的 `minimumSize()` 是**所有子项最小宽度
+    之和**，一行塞 8 个按钮就是 752px，而 Qt 会把这个值一路向上汇总成
+    窗口的 minimumWidth —— 于是窗口再也拖不窄。
+
+    实测事故（2026-11-29）：队列页操作条 8 个控件把窗口最小宽度顶到 1084px。
+    1366×768 笔记本在 125% 缩放下**逻辑宽度只有 1093px**，
+    窗口几乎占满整屏、边缘拖不动，拖动时界面还闪跳。
+
+    本布局的 `minimumSize()` 只取**单个最宽子项**的尺寸 —— 放不下就换行，
+    高度自己长，宽度不再成为窗口的下限。
+
+    用法：`lay = FlowLayout(widget); lay.addWidget(btn)`，
+    用法和 QHBoxLayout 一样（addWidget 的 stretch 参数被忽略）。
+    """
+
+    def __init__(self, parent=None, margin: int = 0, spacing: int = 8):
+        super().__init__(parent)
+        self._items: list = []
+        self._spacing = spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    # ---------- QLayout 必须实现的接口 ---------- #
+    def addItem(self, item) -> None:        # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):           # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int):           # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):          # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:    # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:    # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect: QRect) -> None:     # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def sizeHint(self) -> QSize:            # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:         # noqa: N802
+        """🔴 只取**单个最宽子项**，不是所有子项之和。
+
+        这一行是本次修复的核心：如果按 QHBoxLayout 那样求和，
+        窗口最小宽度又会回到 1084，125% 缩放下照样拖不动。
+        """
+        size = QSize(0, 0)
+        for item in self._items:
+            s = item.minimumSize()
+            size = size.expandedTo(s)
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    # ---------- 排布 ---------- #
+    def _do_layout(self, rect: QRect, apply: bool) -> int:
+        """把子项按行摆开，返回总高度。apply=False 时只算不摆。
+
+        🔴 **行内垂直居中**（用户实测 bug，2026-11-29）：
+        队列页操作条里「全部完成后关机」是个 QCheckBox（16px 高），
+        旁边按钮都是 30px。原来的实现一律按**顶部对齐**（y 不变），
+        于是勾选框比按钮高 7px，看起来像没对齐。
+        QHBoxLayout 默认是垂直居中的 —— 换成 FlowLayout 后必须自己补上。
+        """
+        m = self.contentsMargins()
+        area = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        max_w = area.width()
+
+        # 第一遍：分行。必须先把一行分完才知道这行最高的是谁（垂直基准）。
+        # `max_w <= 0` 是 heightForWidth 的纯计算场景，不换行。
+        lines: list[list] = []
+        cur: list = []
+        cur_w = 0
+        for item in self._items:
+            w = item.sizeHint().width()
+            if cur and max_w > 0 and cur_w + w > max_w:
+                lines.append(cur)
+                cur, cur_w = [], 0
+            cur.append(item)
+            cur_w += w + self._spacing
+        if cur:
+            lines.append(cur)
+
+        # 第二遍：摆位置（行内按各行自己的高度居中）
+        y = area.y()
+        last_bottom = y
+        for line in lines:
+            line_h = max(item.sizeHint().height() for item in line)
+            x = area.x()
+            for item in line:
+                sz = item.sizeHint()
+                if apply:
+                    item.setGeometry(QRect(
+                        QPoint(x, y + (line_h - sz.height()) // 2), sz))
+                x += sz.width() + self._spacing
+            last_bottom = y + line_h
+            y = last_bottom + self._spacing
+        return last_bottom - rect.y() + m.bottom()
 
 
 class HLine(QFrame):

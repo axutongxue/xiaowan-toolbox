@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout,
                                QSpinBox, QWidget)
 
@@ -12,13 +12,25 @@ from ...core.utils import VIDEO_EXTS, human_size
 from ..widgets import Card, Combo, FileArea, FileTable, label
 from .remux_audio import ExtraAudioSection
 from .remux_cover import CoverSection
+from .remux_tracks import TrackCombo, TrackItem
 from .shared import ActionBar, OutputRow, Page, make_file_toolbar
 
-AUDIO_MODES = [
-    ("all", "保留全部音轨"),
-    ("first", "只保留第一条"),
-    ("none", "不要音轨"),
-]
+# 图形字幕的编码名（mov_text / webvtt 都编不了，只能 MKV + copy）
+BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
+
+#: 各容器对字幕的转码目标（None = 不转，原样 copy）
+SUB_CODEC_FOR = {
+    Container.MKV: None,
+    Container.MP4: "mov_text",
+    Container.MOV: "mov_text",
+    Container.WEBM: "webvtt",
+}
+SUB_CODEC_LABEL = {
+    None: "",
+    "copy": "",
+    "mov_text": "mov_text",
+    "webvtt": "webvtt",
+}
 
 AUDIO_CODECS = [
     ("copy", "原样复制（不重编码）"),
@@ -46,6 +58,31 @@ _AUDIO_CHANNELS = [
     (2, "立体声（2 声道）"),
     (1, "单声道"),
 ]
+
+
+def _track_main_audio(st) -> str:
+    """音轨主文案：AAC · 立体声 · 48 kHz"""
+    codec = (st.codec_name or "").upper().replace("AAC", "AAC")
+    if codec == "EAC3":
+        codec = "E-AC3"
+    layout = st.channel_layout or "立体声"
+    layout = {"stereo": "立体声", "mono": "单声道", "5.1(side)": "5.1",
+              "5.1": "5.1", "7.1": "7.1"}.get(layout, layout)
+    parts = [codec or "音频", layout]
+    if st.sample_rate:
+        parts.append(f"{st.sample_rate / 1000:g} kHz")
+    return " · ".join(parts)
+
+
+def _track_main_subtitle(st) -> str:
+    """字幕主文案：ASS / PGS / DVD SUB …"""
+    codec = (st.codec_name or "").lower()
+    names = {
+        "subrip": "SRT", "ass": "ASS", "ssa": "ASS", "webvtt": "WebVTT",
+        "mov_text": "mov_text", "hdmv_pgs_subtitle": "PGS",
+        "dvd_subtitle": "DVD SUB", "dvb_subtitle": "DVB SUB", "xsub": "XSUB",
+    }
+    return names.get(codec, codec.upper() or "字幕")
 
 
 class RemuxPage(Page):
@@ -83,8 +120,18 @@ class RemuxPage(Page):
         self.root.addWidget(self.bar)
         self.root.addStretch(1)
 
-        self.table.filesChanged.connect(self._update_hint)
+        self.table.filesChanged.connect(self._on_files_changed)
         self.cover.changed.connect(self._update_hint)
+        self._update_hint()
+
+    def _on_files_changed(self) -> None:
+        """文件变了要重建轨道列表。
+
+        🔴 `filesChanged` 会发两次（添加时 info=None、探测完成时 info 有值），
+        只判「路径变没变」会漏掉第二次 —— 抽取拆分踩过这个坑。所以每次都重建：
+        条数没变时 TrackCombo 会保留用户的勾选，代价很小。
+        """
+        self._refresh_track_lists()
         self._update_hint()
 
     # ------------------------------------------------------------------ #
@@ -98,10 +145,11 @@ class RemuxPage(Page):
         self.cmb_container.setCurrentIndex(1)  # 默认 MKV，兼容性最稳
         self.cmb_container.currentIndexChanged.connect(self._on_container_changed)
 
-        self.cmb_audio_mode = Combo()
-        for value, text in AUDIO_MODES:
-            self.cmb_audio_mode.addItem(text, value)
-        self.cmb_audio_mode.currentIndexChanged.connect(self._on_audio_mode_changed)
+        # 音轨 / 字幕：多选下拉（点开是带「默认」单选的轨道列表）
+        self.cmb_audio_tracks = TrackCombo("音轨", show_default=True)
+        self.cmb_audio_tracks.changed.connect(self._on_audio_mode_changed)
+        self.cmb_sub_tracks = TrackCombo("字幕", show_default=True)
+        self.cmb_sub_tracks.changed.connect(self._on_track_selection_changed)
 
         self.cmb_audio_codec = Combo()
         for value, text in AUDIO_CODECS:
@@ -111,14 +159,18 @@ class RemuxPage(Page):
         self.spin_audio_br = QSpinBox()
         self.spin_audio_br.setRange(32, 512)
         self.spin_audio_br.setValue(192)
-        self.spin_audio_br.setSuffix(" kbps")
+        self.spin_audio_br.setMinimumWidth(80)
+        # 🔴 单位不塞进数值框（suffix 会把单位画在数字右边、和光标抢位置），
+        # 单独放一个灰字标签 —— 和「视频压缩」页音频那一行完全同一个写法。
+        self.spin_audio_br.setSuffix("")
 
         audio_row = QWidget()
         al = QHBoxLayout(audio_row)
         al.setContentsMargins(0, 0, 0, 0)
-        al.setSpacing(8)
+        al.setSpacing(6)
         al.addWidget(self.cmb_audio_codec, 1)
         al.addWidget(self.spin_audio_br)
+        al.addWidget(label("kbps", "Hint"))
 
         # 采样率与声道：音频转格式从「音频提取」页搬过来时补的。
         # copy 模式下这两项没意义（保持原样），由 _on_audio_mode_changed 禁用。
@@ -134,8 +186,6 @@ class RemuxPage(Page):
         self.cmb_audio_channels.currentIndexChanged.connect(
             lambda _: self._update_hint())
 
-        self.chk_subtitles = QCheckBox("嵌入同名字幕文件（.srt / .ass / .vtt）")
-        self.chk_subtitles.setChecked(True)
         self.chk_faststart = QCheckBox("MP4 启用 faststart（网页秒开）")
         self.chk_faststart.setChecked(True)
 
@@ -145,20 +195,21 @@ class RemuxPage(Page):
         grid.addWidget(label("目标容器"), 0, 0)
         grid.addWidget(self.cmb_container, 0, 1)
         grid.addWidget(label("音轨"), 0, 2)
-        grid.addWidget(self.cmb_audio_mode, 0, 3)
+        grid.addWidget(self.cmb_audio_tracks, 0, 3)
         grid.addWidget(label("音轨编码"), 1, 0)
         grid.addWidget(audio_row, 1, 1)
         grid.addWidget(label("采样率"), 1, 2)
         grid.addWidget(self.cmb_audio_rate, 1, 3)
         grid.addWidget(label("声道"), 2, 0)
         grid.addWidget(self.cmb_audio_channels, 2, 1)
+        grid.addWidget(label("字幕"), 2, 2)
+        grid.addWidget(self.cmb_sub_tracks, 2, 3)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
 
         holder = QWidget()
         holder.setLayout(grid)
         card.add(holder)
-        card.add(self.chk_subtitles)
         card.add(self.chk_faststart)
         self.note = label("", "Hint")
         card.add(self.note)
@@ -188,19 +239,91 @@ class RemuxPage(Page):
                               "建议把「音轨编码」改成转 AAC。")
         else:
             self.note.setText("MKV 什么都能装：多音轨、多字幕、章节都会保留。")
+        # 容器变了，字幕的可选范围/转码格式跟着变
+        self._refresh_track_lists()
+        self._update_hint()
+
+    def _on_track_selection_changed(self) -> None:
         self._update_hint()
 
     def _on_audio_mode_changed(self) -> None:
-        mode = self.cmb_audio_mode.currentData()
         codec = self.cmb_audio_codec.currentData()
-        self.cmb_audio_codec.setEnabled(mode != "none")
+        # 「没有音轨」时编码相关控件全部禁用（没有目标可编）
+        has_audio = bool(self.cmb_audio_tracks.selected_indexes())
+        self.cmb_audio_codec.setEnabled(has_audio)
         # copy 时不重编码，码率/采样率/声道都没有意义 —— 显式禁用，
         # 免得用户以为改了会生效（那是最容易让人以为"设置没起作用"的坑）
-        recoding = mode != "none" and codec != "copy"
+        recoding = has_audio and codec != "copy"
         self.spin_audio_br.setEnabled(recoding)
         self.cmb_audio_rate.setEnabled(recoding)
         self.cmb_audio_channels.setEnabled(recoding)
         self._update_hint()
+
+    # ------------------------------------------------------------------ #
+    # 轨道列表
+    # ------------------------------------------------------------------ #
+    def _refresh_track_lists(self) -> None:
+        """按**第一个文件**的探测结果重建两个多选下拉。
+
+        和预估/操作栏同一口径（全站都是"按第一个文件显示"）；
+        选择本身按「第几条」应用到每个文件，缺轨的自动跳过。
+        """
+        paths = self.table.paths
+        info = self.table.info_for(paths[0]) if paths else None
+        container = self.current_container()
+        sub_codec = SUB_CODEC_FOR.get(container)
+
+        if info is None:
+            self.cmb_audio_tracks.set_items([], "读取文件信息中…")
+            self.cmb_sub_tracks.set_items([], "读取文件信息中…")
+            return
+
+        audio_items = [
+            TrackItem(index=i, main=_track_main_audio(a),
+                      meta=a.title or "", lang=a.language or "",
+                      is_default=a.is_default)
+            for i, a in enumerate(info.audios)
+        ]
+        self.cmb_audio_tracks.set_items(
+            audio_items,
+            "勾选的音轨会全部装进同一个输出文件；"
+            "「默认音轨」是单选，播放器打开时默认播它。不勾 = 不要音轨。"
+            "选择按「第几条」应用到每个文件，缺轨的文件自动跳过。")
+
+        sub_items = []
+        for i, s in enumerate(info.subtitles):
+            codec = (s.codec_name or "").lower()
+            bitmap = codec in BITMAP_SUB_CODECS
+            disabled = bitmap and container != Container.MKV
+            reason = ""
+            if disabled:
+                reason = f"{container.value.upper()} 装不下"
+            main = _track_main_subtitle(s)
+            if sub_codec and not bitmap:
+                main = f"{main} → {sub_codec}"
+            sub_items.append(TrackItem(
+                index=i, main=main, meta=s.title or "",
+                lang=s.language or "", disabled=disabled, reason=reason,
+                is_default=s.is_default))
+        footer = ("MKV 原样复制：ASS 的特效、字体、样式全部保留。" if container == Container.MKV
+                  else f"文本字幕会转成 {sub_codec}：ASS 特效、字体、定位会丢失，只保留文字和时间轴。"
+                  "要保留样式请用 MKV。")
+        if any(i.disabled for i in sub_items):
+            footer = (f"图形字幕（PGS / DVD）是图片，{container.value.upper()} 装不下，"
+                      "只能改用 MKV。" + footer)
+        self.cmb_sub_tracks.set_items(sub_items, footer)
+        self.cmb_sub_tracks.set_extra_row(
+            "自动匹配同名文件", "每个文件各用各的（.srt / .ass / .vtt）",
+            checked=True)
+
+        # 自动取消勾选「当前容器装不下」的字幕，并在底部说明已取消
+        # （不弹窗：用户只是换了个容器，不该被打断）
+        bad = [i.index for i in sub_items if i.disabled]
+        if bad:
+            selected = [i for i in self.cmb_sub_tracks.selected_indexes()
+                        if i not in bad]
+            if len(selected) != len(self.cmb_sub_tracks.selected_indexes()):
+                self.cmb_sub_tracks.set_selected(selected)
 
     def _update_hint(self) -> None:
         paths = self.table.paths
@@ -240,16 +363,30 @@ class RemuxPage(Page):
             return
 
         tracks = []
+        picked_audio = self.cmb_audio_tracks.selected_indexes()
+        picked_subs = self.cmb_sub_tracks.selected_indexes()
         if info.audios:
-            tracks.append(f"{len(info.audios)} 条音轨")
+            tracks.append(f"保留 {len(picked_audio)}/{len(info.audios)} 条音轨")
         if info.subtitles:
-            tracks.append(f"{len(info.subtitles)} 条内嵌字幕")
+            tracks.append(f"{len(picked_subs)}/{len(info.subtitles)} 条内嵌字幕")
         # 让额外音频卡知道源时长（用于显示"音频短/长多少"的对比）
         self.extra.set_source(info)
         detail = "、".join(tracks) if tracks else "只有视频轨"
-        action = "不重新编码，秒级完成" if self.cmb_audio_codec.currentData() == "copy" \
-            else "音频需重新编码"
+        recode = self.cmb_audio_codec.currentData() != "copy"
+        action = "不重新编码，秒级完成" if not recode else "音频需重新编码"
+        # 默认轨也写进操作栏 —— 用户该在按钮旁看到"打开会先播哪条"
+        default_bits = []
+        da = self.cmb_audio_tracks.default_index()
+        if da is not None and info.audios and da < len(info.audios):
+            a = info.audios[da]
+            default_bits.append(f"默认音轨 {a.title or a.language or f'第 {da + 1} 条'}")
+        ds = self.cmb_sub_tracks.default_index()
+        if ds is not None and info.subtitles and ds < len(info.subtitles):
+            s = info.subtitles[ds]
+            default_bits.append(f"默认字幕 {s.title or s.language or f'第 {ds + 1} 条'}")
         hint = f"{prefix}{detail} · 原文件 {human_size(info.size)} · {action}"
+        if default_bits:
+            hint += " · " + "、".join(default_bits)
 
         # 封面会失效时，警示顶到按钮旁边 —— 用户看的是「开始封装」，
         # 不是下面那张卡片。
@@ -317,22 +454,27 @@ class RemuxPage(Page):
         if not paths or not self.ctx.env.ready:
             return
         container = self.current_container()
-        audio_mode = self.cmb_audio_mode.currentData() or "all"
         audio_codec = self.cmb_audio_codec.currentData() or "copy"
         bitrate = self.spin_audio_br.value()
         rate = int(self.cmb_audio_rate.currentData() or 0)
         channels = int(self.cmb_audio_channels.currentData() or 0)
+        # 轨道选择按「第几条」应用到每个文件；缺轨的由 `-map 0:a:{i}?` 跳过
+        audio_tracks = self.cmb_audio_tracks.selected_indexes()
+        subtitle_tracks = self.cmb_sub_tracks.selected_indexes()
+        default_audio = self.cmb_audio_tracks.default_index()
+        default_subtitle = self.cmb_sub_tracks.default_index()
+        embed_subs = self.cmb_sub_tracks.extra_checked()
 
         tasks = []
         for path in paths:
             info = self.table.info_for(path)
             tasks.append(build_remux_task(
                 self.ctx, path, info, container,
-                audio_mode=audio_mode, audio_codec=audio_codec,
+                audio_codec=audio_codec,
                 audio_bitrate_kbps=bitrate,
                 audio_sample_rate=rate,
                 audio_channels=channels,
-                embed_subtitles=self.chk_subtitles.isChecked(),
+                embed_subtitles=embed_subs,
                 faststart=self.chk_faststart.isChecked(),
                 auto_cover=self.cover.auto_cover(),
                 fallback_cover=self.cover.global_cover(),
@@ -340,6 +482,10 @@ class RemuxPage(Page):
                 extra_audio_replace=self.extra.replace_original(),
                 extra_audio_fill=self.extra.fill_mode(),
                 extra_audio_lang=self.extra.language_tag(),
+                audio_tracks=audio_tracks,
+                subtitle_tracks=subtitle_tracks,
+                default_audio=default_audio,
+                default_subtitle=default_subtitle,
             ))
 
         self.ctx.queue.add_many(tasks)
