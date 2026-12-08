@@ -4,7 +4,7 @@ Windows 上经典视频压缩工具「小丸工具箱」的重制版，**macOS /
 基于 **PySide6 (Qt 6) + FFmpeg**，原生桌面风格，支持浅色 / 深色主题。
 
 > 本项目 fork 自 [52ting/xiaowan-toolbox](https://github.com/52ting/xiaowan-toolbox)
-> （原版小丸工具箱跨平台重制版 1.2.4），在此基础上重构并继续开发至 2.3.0：
+> （原版小丸工具箱跨平台重制版 1.2.4），在此基础上重构并继续开发至 2.3.1：
 > 按文件大小页重做、试压、后台运行、用途一键配置、AV1 硬件编码、
 > Web 端兼容性体系，以及 macOS 离线打包方案。
 > 感谢原作者的奠基工作。
@@ -34,8 +34,8 @@ Windows 上经典视频压缩工具「小丸工具箱」的重制版，**macOS /
 
 | 平台 | 怎么装 |
 | --- | --- |
-| **Windows** | 下载 [`XiaoWanToolbox-2.3.0.exe`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest)（约 218 MB，单文件免安装）双击即用。**自带 ffmpeg**，装完直接能用 |
-| **macOS** | 下载 [`XiaoWanToolbox-2.3.0-mac.zip`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest)，解压后双击「打包小丸工具箱.command」生成 `.app`（约 3–8 分钟，全程离线）。包里自带两架构 ffmpeg，**不需要装 Homebrew** |
+| **Windows** | 下载 [`XiaoWanToolbox-2.3.1.exe`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest)（约 218 MB，单文件免安装）双击即用。**自带 ffmpeg**，装完直接能用 |
+| **macOS** | 下载 [`XiaoWanToolbox-2.3.1-mac.zip`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest)，解压后双击「打包小丸工具箱.command」生成 `.app`（约 3–8 分钟，全程离线）。包里自带两架构 ffmpeg，**不需要装 Homebrew** |
 
 ### 不想带 ffmpeg 的小体积版
 
@@ -43,15 +43,15 @@ Windows 上经典视频压缩工具「小丸工具箱」的重制版，**macOS /
 
 | 平台 | 文件 | 大小 | 前提 |
 | --- | --- | --- | --- |
-| Windows | [`XiaoWanToolbox-2.3.0-lite.exe`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest) | 约 **47 MB** | 本机有 ffmpeg（`PATH` 里能找到），或在「功能设置」里指定路径 |
-| macOS | [`XiaoWanToolbox-2.3.0-mac-lite.zip`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest) | 约 **181 MB** | 出包那台 mac 上有 ffmpeg（`brew install ffmpeg`） |
+| Windows | [`XiaoWanToolbox-2.3.1-lite.exe`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest) | 约 **47 MB** | 本机有 ffmpeg（`PATH` 里能找到），或在「功能设置」里指定路径 |
+| macOS | [`XiaoWanToolbox-2.3.1-mac-lite.zip`](https://github.com/axutongxue/xiaowan-toolbox/releases/latest) | 约 **181 MB** | 出包那台 mac 上有 ffmpeg（`brew install ffmpeg`） |
 
 精简版启动更快（Windows 版不用每次解压 460 MB 的 ffmpeg），但**首次打开会显示「未找到 ffmpeg」**，到「功能设置」里指定路径即可。
 
 全部版本与下载：<https://github.com/axutongxue/xiaowan-toolbox/releases>
 
-> 🔴 **发布包必须用英文名**（如 `XiaoWanToolbox-2.3.0.exe`）：GitHub Release 会剥掉
-> 资产名里的非 ASCII 字符，中文名 `小丸工具箱-2.3.0.exe` 会被削成 `-2.3.0-.exe`。
+> 🔴 **发布包必须用英文名**（如 `XiaoWanToolbox-2.3.1.exe`）：GitHub Release 会剥掉
+> 资产名里的非 ASCII 字符，中文名 `小丸工具箱-2.3.1.exe` 会被削成 `-2.3.1-.exe`。
 > 程序本身的界面、窗口标题、安装后的快捷方式全是中文，不受影响。
 
 ## ffmpeg 从哪来
@@ -101,13 +101,13 @@ Windows 上经典视频压缩工具「小丸工具箱」的重制版，**macOS /
 
 ### 方式一：单文件 exe（推荐）
 
-下载 `XiaoWanToolbox-2.3.0.exe`（约 218 MB，单文件免安装）双击即用，自带 ffmpeg。
+下载 `XiaoWanToolbox-2.3.1.exe`（约 218 MB，单文件免安装）双击即用，自带 ffmpeg。
 每次启动会先解压内置 ffmpeg，首次启动稍慢几秒（之后有缓存）。
 
 ### 方式二：安装程序（备选）
 
 仓库保留了 Inno Setup 脚本，想做成传统安装器也可以：
-`ISCC.exe packaging\xiaowan_setup.iss` 产出 `installer_out\小丸工具箱-2.3.0-安装程序.exe`。
+`ISCC.exe packaging\xiaowan_setup.iss` 产出 `installer_out\小丸工具箱-2.3.1-安装程序.exe`。
 不写注册表脏数据、不装服务，卸载就是删目录 + 删快捷方式。
 
 安装程序长这样（Inno Setup 打包）：
@@ -153,7 +153,7 @@ python packaging\build_windows.py --onedir   # 目录式（启动更快）
 ISCC.exe packaging\xiaowan_setup.iss
 ```
 
-产物：`installer_out\小丸工具箱-2.3.0-安装程序.exe`。
+产物：`installer_out\小丸工具箱-2.3.1-安装程序.exe`。
 需要 [Inno Setup 6](https://jrsoftware.org/isdl.php)（用 winget 装也行：
 `winget install -e --id JRSoftware.InnoSetup`）。
 脚本会读取 `packaging\ChineseSimplified.isl`，中文界面对外可用，无需额外装语言包。
@@ -167,7 +167,7 @@ macOS 上不提供现成的 `.app`（未做 Apple 公证，跨机分发体验不
 ### 方式一：离线打包 zip（推荐）
 
 从 [Releases](https://github.com/axutongxue/xiaowan-toolbox/releases) 下载
-**`XiaoWanToolbox-2.3.0-mac.zip`**，解压后在**终端**里：
+**`XiaoWanToolbox-2.3.1-mac.zip`**，解压后在**终端**里：
 
 ```bash
 cd ~/Downloads/xiaowan-toolbox    # 换成你实际解压的位置

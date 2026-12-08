@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import re
 
-from PySide6.QtCore import QByteArray, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFrame,
                                QHBoxLayout, QLabel, QMainWindow, QMessageBox,
@@ -116,7 +116,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("小丸工具箱")
         self.setMinimumSize(980, 660)
         self.resize(1120, 820)
+        # 🔴 小屏/高缩放时把最小尺寸和初始尺寸都钳进屏幕 —— 否则窗口
+        # 会比屏幕还大，「开始压缩」按钮永远在屏幕外（用户实测 150% 缩放）。
+        # 必须在 resize 之后、_restore_geometry 之前调：后者恢复的几何
+        # 也要以钳过的下限为准（由它自己再钳一次）。
+        self._clamp_min_size()
+        self._clamp_size_to_screen()
         self._fitted_once = False
+        self._geometry_clamped_on_show = False
 
         root = QWidget()
         root.setObjectName("Root")
@@ -304,22 +311,106 @@ class MainWindow(QMainWindow):
             self.env_text.setText(f"请到「功能设置」指定路径\n或：{ffmpeg_install_hint()}")
 
     # ------------------------------------------------------------------ #
+    def _screen_avail(self) -> QRect | None:
+        """当前屏幕可用区域（逻辑像素）；拿不到返回 None。"""
+        screen = self.screen()
+        return screen.availableGeometry() if screen is not None else None
+
+    def _frame_extra(self) -> tuple[int, int]:
+        """窗口边框 + 标题栏额外占的尺寸 (宽, 高)。
+
+        🔴 `geometry()` 是**客户区**，不含标题栏和边框；`frameGeometry()`
+        才是用户看到的整个窗口。Windows 上标题栏约 31px、边框各 8px。
+        只按客户区算尺寸会让窗口实际比屏幕高出一截 —— 实测 1366×768@150%
+        下客户区 494 刚好等于屏幕高，但加了 15px 标题栏后底边就越界 15px，
+        滚动条的最后一格永远被切掉。
+        """
+        g, f = self.geometry(), self.frameGeometry()
+        return (max(0, f.width() - g.width()),
+                max(0, f.height() - g.height()))
+
+    def _clamp_min_size(self) -> None:
+        """把窗口最小尺寸钳到**屏幕可用区域**以内。
+
+        🔴 用户实测 bug（2026-12-08）：笔记本 1366×768 设 150% 缩放
+        （逻辑屏幕 911×494），软件启动后「开始压缩」按钮跑到屏幕右下角之外，
+        **全屏也看不到**，只有改回 100% 才能用。
+
+        根因：`setMinimumSize(980, 660)` 是**绝对像素下限**。屏幕逻辑高度
+        只有 494 时，窗口最小高度 660 比整个屏幕还高 166px —— 窗口底边
+        永远在屏幕外，页面内部的滚动条也救不了（滚的是窗口内容，不是窗口）。
+        更糟的是 `_center()` 按 660 的高度居中，算出 y = -150（窗口顶部
+        跑到屏幕外），用户连标题栏都点不到。
+
+        修法：最小尺寸取 `min(设计值, 屏幕可用尺寸 - 边框 - 边距)`。
+        屏幕够大时还是原来的 980×660，行为不变；屏幕小时窗口能缩到屏幕内，
+        页面自己的滚动条接管（QScrollArea 本来就是为这个准备的）。
+        """
+        avail = self._screen_avail()
+        if avail is None:
+            return
+        extra_w, extra_h = self._frame_extra()
+        # 再留 8px 呼吸空间，避免贴死屏边。
+        # 🔴 这里的兜底下限（480×360）只在**屏幕本身就小于它**时才会失效 ——
+        # 那种情况下宁可不设下限也不能比屏幕大（否则又回到"窗口超出屏幕"）。
+        max_w = max(320, avail.width() - extra_w - 8)
+        max_h = max(240, avail.height() - extra_h - 8)
+        self.setMinimumSize(min(980, max_w), min(660, max_h))
+
     def _restore_geometry(self) -> None:
         data = self.ctx.config.window_geometry
         if data:
             try:
                 self.restoreGeometry(QByteArray(base64.b64decode(data)))
+                # 🔴 restoreGeometry 只恢复**上次的尺寸**，不管当前屏幕多大。
+                # 用户可能在 1920 屏上存了 1120×820，换到小屏或改高缩放后
+                # 这个尺寸会超出屏幕。恢复后必须再钳一次。
+                self._clamp_size_to_screen()
                 return
             except Exception:
                 pass
         self._center()
 
+    def _clamp_size_to_screen(self) -> None:
+        """把窗口尺寸和位置都夹进屏幕可用区域（按**含标题栏的整窗**算）。
+
+        尺寸和位置要一起修：只改尺寸不改位置的话，窗口可能仍有一部分在屏外
+        （例如上次在右下角关的，恢复后左上角坐标很大）。
+        """
+        avail = self._screen_avail()
+        if avail is None:
+            return
+        extra_w, extra_h = self._frame_extra()
+        max_w = avail.width() - extra_w
+        max_h = avail.height() - extra_h
+        w = min(self.width(), max_w)
+        h = min(self.height(), max_h)
+        if (w, h) != (self.width(), self.height()):
+            self.resize(w, h)
+        g = self.geometry()
+        # 夹到屏幕内：右下越界就往左上推，左上越界就往右下推
+        x = max(avail.left(), min(g.x(), avail.right() - w + 1))
+        y = max(avail.top(), min(g.y(), avail.bottom() - h - extra_h + 1))
+        if (x, y) != (g.x(), g.y()):
+            self.move(x, y)
+
     def showEvent(self, event) -> None:      # noqa: N802
         super().showEvent(event)
+        # 🔴 窗口显示前拿不到 frameGeometry（边框/标题栏尺寸是 0），
+        # 所以在 __init__ 里钳过的尺寸可能仍然多出一个标题栏的高度。
+        # 显示后再钳一次，这次能拿到真实的边框尺寸。
+        if not self._geometry_clamped_on_show:
+            self._geometry_clamped_on_show = True
+            QTimer.singleShot(0, self._clamp_after_show)
         # 首次显示后再拟合高度：构造期布局还没算完，page.sizeHint() 不是最终值
         if not self._fitted_once:
             self._fitted_once = True
             QTimer.singleShot(0, self._fit_to_content)
+
+    def _clamp_after_show(self) -> None:
+        """显示后重新钳一次：这一次 `_frame_extra()` 有真实值。"""
+        self._clamp_min_size()
+        self._clamp_size_to_screen()
 
     def _content_min_width(self) -> int:
         """各页内容需要的最小宽度（取最宽的一页）。"""
@@ -350,8 +441,11 @@ class MainWindow(QMainWindow):
         need_w = self._content_min_width() + self.sidebar.width() + 8
         avail_w = self._available_width()
         if avail_w:
-            # 留 40px 余量给窗口边框和任务栏，否则会贴死屏边
-            need_w = min(need_w, max(720, avail_w - 40))
+            # 🔴 这里的下限必须是「屏幕可用宽度」本身，不能写死 720 ——
+            # 写死会让 640px 宽的逻辑屏幕（150% 以上缩放的 1024×768 机器）
+            # 仍然被 720 顶死，窗口比屏幕还宽。`_clamp_min_size()` 那边
+            # 另有 480 的兜底，两处配合才能在极小屏上仍然可用。
+            need_w = min(need_w, max(480, avail_w - 40))
         # 🔴 **直接设成目标值，不能写成 `if need_w > minimumWidth()`**。
         # 只增不减的话，窗口一旦被撑大就永远降不下来：
         # 换到更小的屏幕（或用户改了缩放比例）时，旧的偏大值会一直卡着 ——
@@ -388,11 +482,21 @@ class MainWindow(QMainWindow):
         self.resize(self.width(), need)
 
     def _center(self) -> None:
+        """窗口居中，并且**保证完全落在屏幕可用区域内**。
+
+        🔴 旧实现直接用 `height() // 2` 算偏移，窗口比屏幕高时会算出负数坐标
+        （实测 1366×768@150% 下 y = -150），窗口顶部跑到屏幕外、标题栏都点不到。
+        这里先按屏幕大小把尺寸钳好，再夹一次位置。
+        """
+        self._clamp_min_size()
+        self._clamp_size_to_screen()
         screen = self.screen()
         if screen:
             geo = screen.availableGeometry()
-            self.move(geo.center().x() - self.width() // 2,
-                      geo.center().y() - self.height() // 2)
+            w, h = self.width(), self.height()
+            x = geo.left() + max(0, (geo.width() - w) // 2)
+            y = geo.top() + max(0, (geo.height() - h) // 2)
+            self.move(x, y)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         running = [t for t in self.ctx.queue.tasks

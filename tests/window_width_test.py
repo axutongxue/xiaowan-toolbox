@@ -146,6 +146,49 @@ def main() -> int:
     check("能缩到最小尺寸", win.width() == win.minimumWidth(), f"{win.width()}px")
     check("缩到最小后仍可操作（没崩）", win.isVisible())
 
+    print("\n[7] 高缩放 / 小逻辑屏：窗口不能比屏幕大")
+    # 🔴 用户实测 bug（2026-12-08）：1366×768 笔记本设 150% 缩放，
+    # 逻辑屏幕只有 911×494，而窗口最小尺寸写死 980×660 ——
+    # 窗口比整个屏幕还高 166px，「开始压缩」按钮永远在屏幕外，
+    # **全屏也看不到**，只有改回 100% 能用。
+    #
+    # 这里不依赖真实缩放（测试机 DPR 固定），而是直接模拟
+    # `_screen_avail()` 返回小屏幕，验证窗口尺寸会被钳住。
+    from PySide6.QtCore import QRect
+
+    for name, w, h in (("1366×768@150%（911×494）", 911, 494),
+                       ("1280×720@200%（640×360）", 640, 360),
+                       ("1920×1080@100%（1920×1040）", 1920, 1040)):
+        win._screen_avail = lambda w=w, h=h: QRect(0, 0, w, h)
+        win._clamp_min_size()
+        win._clamp_size_to_screen()
+        min_w, min_h = win.minimumWidth(), win.minimumHeight()
+        cur_w, cur_h = win.width(), win.height()
+        check(f"{name}: 最小宽度 ≤ 屏幕宽",
+              min_w <= w, f"{min_w} ≤ {w}")
+        check(f"{name}: 最小高度 ≤ 屏幕高",
+              min_h <= h, f"{min_h} ≤ {h}")
+        check(f"{name}: 当前尺寸 ≤ 屏幕",
+              cur_w <= w and cur_h <= h, f"{cur_w}×{cur_h} vs {w}×{h}")
+
+    # 恢复真实屏幕，别影响后面的断言
+    from PySide6.QtWidgets import QApplication as _QA
+    real = _QA.instance().primaryScreen().availableGeometry()
+    win._screen_avail = lambda: real
+    win._clamp_min_size()
+    win._clamp_size_to_screen()
+
+    print("\n[8] 窗口位置不能跑出屏幕（旧 _center 会算出负坐标）")
+    # 模拟：窗口比屏幕高时，居中算出来的 y 是负数
+    win._screen_avail = lambda: QRect(0, 0, 900, 480)
+    win._clamp_size_to_screen()
+    g = win.geometry()
+    check("窗口顶边 ≥ 屏幕顶边", g.top() >= 0, f"top={g.top()}")
+    check("窗口左边 ≥ 屏幕左边", g.left() >= 0, f"left={g.left()}")
+    win._screen_avail = lambda: real
+    win._clamp_min_size()
+    win._clamp_size_to_screen()
+
     print("\n" + "=" * 56)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     for n in FAIL:
